@@ -95,7 +95,7 @@ test('local app: token and host checks, then export, plan, import and undo over 
     assert.equal(bad.status, 400);
 
     // Import, then undo.
-    const imp = await (await post(baseB, b.token, '/api/import', { file: e1.out, maps: [{ from: proj, to: elsewhere }] })).json();
+    const imp = await (await post(baseB, b.token, '/api/import', { file: e1.out, maps: [{ from: proj, to: elsewhere }], allowRunning: true })).json();
     const impDone = await waitJob(baseB, b.token, imp.job);
     assert.equal(impDone.type, 'done', JSON.stringify(impDone.data));
     assert.equal(await fs.readFile(path.join(newHome, '.claude', 'CLAUDE.md'), 'utf8'), 'rules');
@@ -103,6 +103,17 @@ test('local app: token and host checks, then export, plan, import and undo over 
     assert.equal(undo.status, 200);
     assert.equal(await fs.readFile(path.join(newHome, '.claude', 'CLAUDE.md'), 'utf8'), 'old rules on new machine');
     assert.equal((await post(baseB, b.token, '/api/undo', { dir: root })).status, 400);
+
+    // Cancel: a big export stopped right away leaves no file behind.
+    for (let i = 0; i < 400; i++) await write(path.join(oldHome, '.claude', 'projects', '-big', `s${i}.jsonl`), 'x'.repeat(20_000) + '\n');
+    const big = path.join(root, 'big.agentmove.tgz');
+    const e3 = await (await post(baseA, a.token, '/api/export', { out: big, claude: true, codex: true, history: true })).json();
+    assert.equal((await post(baseA, a.token, `/api/jobs/${e3.job}/cancel`, {})).status, 200);
+    const cancelled = await waitJob(baseA, a.token, e3.job);
+    if (cancelled.type === 'failed') {
+      assert.equal(cancelled.data.name, 'AbortError');
+      await assert.rejects(fs.access(big));
+    }
 
     // Wrong Host header (DNS rebinding) is refused.
     const http = await import('node:http');

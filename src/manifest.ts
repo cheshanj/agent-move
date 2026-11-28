@@ -26,4 +26,14 @@ export interface Manifest {
   codex: { included: boolean; fileCount: number; projects: string[] } | null;
   /** Things the user should know, e.g. secret-looking values that were kept. */
   warnings: string[];
+  /** Files or folders that could not be read. When non-empty the bundle is incomplete. */
+  errors?: { path: string; message: string }[];
+  /** Every file in the bundle (bundle-relative, '/'-separated) with size and sha256. */
+  files?: BundleFile[];
+}
+
+export interface BundleFile {
+  path: string;
+  size: number;
+  sha256: string;
 }

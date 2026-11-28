@@ -25,8 +25,12 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm test
-      - name: CLI smoke test
+      - name: Self-test the packed npm package
         shell: bash
         run: |
-          node dist/src/cli.js --version
-          node dist/src/cli.js --help > /dev/null
+          npm pack
+          mkdir -p "$RUNNER_TEMP/try" && cd "$RUNNER_TEMP/try"
+          npm init -y > /dev/null
+          npm install "$GITHUB_WORKSPACE"/agent-move-*.tgz
+          npx --no-install agent-move --version
+          npx --no-install agent-move --self-test

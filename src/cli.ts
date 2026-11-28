@@ -9,6 +9,8 @@ import { resolveLocations, type LocationOverrides } from './locations.js';
 import { parseMapping, type Mapping } from './rewrite.js';
 import { VERSION } from './version.js';
 import { listBackups, restoreBackup } from './restore.js';
+import { AgentsRunningError } from './import.js';
+import { selfTest } from './selftest.js';
 import fsp from 'node:fs/promises';
 
 const HELP = `agent-move ${VERSION}
@@ -41,6 +43,7 @@ Options:
   --dry-run           Show the plan without writing anything
   -y, --yes           Don't ask for confirmation
   --no-backup         Don't back up existing files to ~/.agent-move-backups first
+  --force             Import even while Claude Code or Codex is running (not recommended)
   --claude-dir DIR    Claude Code config dir (default: $CLAUDE_CONFIG_DIR or ~/.claude)
   --codex-dir DIR     Codex home (default: $CODEX_HOME or ~/.codex)
   -h, --help          Show help
@@ -69,6 +72,8 @@ async function main(argv: string[]): Promise<number> {
       map: { type: 'string', multiple: true, default: [] },
       'dry-run': { type: 'boolean', default: false },
       yes: { type: 'boolean', short: 'y', default: false },
+      force: { type: 'boolean', default: false },
+      'self-test': { type: 'boolean', default: false },
       'claude-dir': { type: 'string' },
       'codex-dir': { type: 'string' },
       home: { type: 'string' }, // for testing
@@ -77,6 +82,11 @@ async function main(argv: string[]): Promise<number> {
     },
   });
 
+  if (values['self-test']) {
+    await selfTest();
+    console.log('agent-move self-test OK');
+    return 0;
+  }
   if (values.version) {
     console.log(VERSION);
     return 0;
@@ -126,6 +136,7 @@ async function main(argv: string[]): Promise<number> {
       console.log(`  History:     ${m.includesHistory ? 'included' : 'left out'}`);
       console.log(`  Left out:    login tokens, caches and per-machine state (${res.skipped.length} items)`);
       for (const w of m.warnings) console.log(`  Warning:     ${w}`);
+      for (const e of m.errors ?? []) console.log(`  Not read:    ${e.path} (${e.message})`);
       console.log('\nCopy this file to the new computer and run: npx agent-move import <file>');
       console.log('It contains your chat history. Keep it private and delete it when done.');
       return 0;
@@ -141,7 +152,7 @@ async function main(argv: string[]): Promise<number> {
     case 'import': {
       if (!file) throw new Error('Usage: agent-move import FILE [--map OLD=NEW]');
       const maps: Mapping[] = (values.map ?? []).map(parseMapping).map((m) => ({ from: m.from, to: path.resolve(expandHome(m.to)) }));
-      const opts = { maps, claude: !values['no-claude'], codex: !values['no-codex'], backup: !values['no-backup'], log };
+      const opts = { maps, claude: !values['no-claude'], codex: !values['no-codex'], backup: !values['no-backup'], allowRunning: values.force, log };
       const preview = await importBundle(file, loc, { ...opts, dryRun: true });
       printPlan(preview.plan, true);
       if (values['dry-run']) {
@@ -158,8 +169,18 @@ async function main(argv: string[]): Promise<number> {
           return 1;
         }
       }
-      const res = await importBundle(file, loc, { ...opts, dryRun: false });
+      let res;
+      try {
+        res = await importBundle(file, loc, { ...opts, dryRun: false });
+      } catch (e) {
+        if (e instanceof AgentsRunningError) {
+          for (const r of e.running) console.error(`  running: ${r.command} (pid ${r.pid})`);
+          throw new Error(`${e.message} (Or re-run with --force.)`);
+        }
+        throw e;
+      }
       console.log(`\nDone. Wrote ${res.filesWritten} files.`);
+      for (const w of res.warnings) console.log(`Warning: ${w}`);
       if (res.backupDir) console.log(`Previous files were backed up to ${res.backupDir}`);
       console.log('\nNext: sign in again on this computer.');
       if (res.plan.targets.claudeDir || res.plan.targets.claudeJson) console.log('  Claude Code: run `claude` and use /login');
@@ -213,6 +234,10 @@ function printPlan(plan: ImportPlan, forImport: boolean): void {
       console.log('\n  Tip: if your code lives somewhere else here, add --map OLD=NEW, e.g.');
       console.log('       --map /Users/me/code=D:\\code');
     }
+  }
+  if (plan.invalidNames.length) {
+    console.log(`\n  ${plan.invalidNames.length} file(s) can't be created on this computer and will be skipped:`);
+    for (const n of plan.invalidNames) console.log(`    ${n.path}: ${n.problem}`);
   }
   if (plan.unknownClaudeProjects.length) {
     console.log(`\n  ${plan.unknownClaudeProjects.length} Claude history folder(s) have no known path and keep their names:`);

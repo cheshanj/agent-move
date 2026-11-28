@@ -15,7 +15,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detect } from '../detect.js';
 import { exportBundle } from '../export.js';
-import { importBundle } from '../import.js';
+import { AgentsRunningError, importBundle } from '../import.js';
+import { findRunningAgents } from '../processes.js';
 import type { Locations } from '../locations.js';
 import type { ProgressEvent } from '../progress.js';
 import { listBackups, restoreBackup } from '../restore.js';
@@ -53,6 +54,8 @@ type Job = {
   error?: string;
   finished: boolean;
   listeners: Set<http.ServerResponse>;
+  abort: AbortController;
+  failure?: { message: string; name: string; running?: unknown };
 };
 
 const MIME: Record<string, string> = {
@@ -212,10 +215,10 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
   const downloads = path.join(loc.home, 'Downloads');
   const defaultOutDir = fs.existsSync(downloads) ? downloads : loc.home;
 
-  function startJob(run: (onProgress: (e: ProgressEvent) => void) => Promise<unknown>): string {
+  function startJob(run: (onProgress: (e: ProgressEvent) => void, signal: AbortSignal) => Promise<unknown>): string {
     if (busy) throw new HttpError(409, 'Another export or import is still running.');
     busy = true;
-    const job: Job = { id: crypto.randomBytes(8).toString('hex'), events: [], finished: false, listeners: new Set() };
+    const job: Job = { id: crypto.randomBytes(8).toString('hex'), events: [], finished: false, listeners: new Set(), abort: new AbortController() };
     jobs.set(job.id, job);
     const send = (type: string, data: unknown) => {
       for (const l of job.listeners) l.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -224,7 +227,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       job.events.push(e);
       if (job.events.length > 50) job.events.splice(0, job.events.length - 50);
       send('progress', e);
-    }).then(
+    }, job.abort.signal).then(
       (result) => {
         job.result = result;
         job.finished = true;
@@ -232,8 +235,13 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       },
       (err: unknown) => {
         job.error = err instanceof Error ? err.message : String(err);
+        job.failure = {
+          message: job.error,
+          name: job.abort.signal.aborted ? 'AbortError' : err instanceof Error ? err.name : 'Error',
+          ...(err instanceof AgentsRunningError ? { running: err.running } : {}),
+        };
         job.finished = true;
-        send('failed', { message: job.error });
+        send('failed', job.failure);
       },
     ).finally(() => {
       busy = false;
@@ -271,6 +279,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       freeBytes: await freeBytes(defaultOutDir),
       bundles: await findBundles([downloads, process.cwd(), loc.home, path.join(loc.home, 'Desktop')]),
       backups: (await listBackups(loc)).slice(0, 5),
+      running: await findRunningAgents(),
     }),
 
     'POST /api/export': async (b) => {
@@ -285,9 +294,9 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const history = bool(b.history, true);
       return {
         out,
-        job: startJob(async (onProgress) => {
+        job: startJob(async (onProgress, signal) => {
           await fsp.mkdir(path.dirname(out), { recursive: true });
-          const res = await exportBundle(loc, { out, claude, codex, history, onProgress, log });
+          const res = await exportBundle(loc, { out, claude, codex, history, onProgress, signal, log });
           const st = await fsp.stat(res.out);
           return { out: res.out, bytes: st.size, manifest: res.manifest, skipped: res.skipped };
         }),
@@ -305,7 +314,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
         codex: bool(b.codex, true),
       });
       const st = await fsp.stat(file);
-      return { file, bytes: st.size, plan: res.plan, freeBytes: await freeBytes(loc.home) };
+      return { file, bytes: st.size, plan: res.plan, freeBytes: await freeBytes(loc.home), running: await findRunningAgents() };
     },
 
     'POST /api/import': async (b) => {
@@ -313,10 +322,11 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const maps = parseMaps(b.maps);
       const claude = bool(b.claude, true);
       const codex = bool(b.codex, true);
+      const allowRunning = bool(b.allowRunning, false);
       return {
-        job: startJob(async (onProgress) => {
-          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, onProgress, log });
-          return { backupDir: res.backupDir, filesWritten: res.filesWritten, plan: res.plan, file };
+        job: startJob(async (onProgress, signal) => {
+          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, allowRunning, onProgress, signal, log });
+          return { backupDir: res.backupDir, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings };
         }),
       };
     },
@@ -434,13 +444,20 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
         const last = job.events[job.events.length - 1];
         if (last) res.write(`event: progress\ndata: ${JSON.stringify(last)}\n\n`);
         if (job.finished) {
-          res.write(job.error ? `event: failed\ndata: ${JSON.stringify({ message: job.error })}\n\n` : `event: done\ndata: ${JSON.stringify(job.result)}\n\n`);
+          res.write(job.error ? `event: failed\ndata: ${JSON.stringify(job.failure)}\n\n` : `event: done\ndata: ${JSON.stringify(job.result)}\n\n`);
           res.end();
           return;
         }
         job.listeners.add(res);
         req.on('close', () => job.listeners.delete(res));
         return;
+      }
+      const cm = /^\/api\/jobs\/([0-9a-f]+)\/cancel$/.exec(url.pathname);
+      if (req.method === 'POST' && cm) {
+        const job = jobs.get(cm[1]!);
+        if (!job) return sendJson(res, 404, { error: 'No such job.' });
+        if (!job.finished) job.abort.abort();
+        return sendJson(res, 200, { ok: true });
       }
       if (req.method === 'POST' && url.pathname === '/api/upload') return sendJson(res, 200, await handleUpload(req, url));
 

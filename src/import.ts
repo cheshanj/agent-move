@@ -2,11 +2,18 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as tar from 'tar';
-import { copyFile, exists, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
+import fs from 'node:fs';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { parse as parseToml } from 'smol-toml';
+import { copyFile, exists, sha256File, sizeOf, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
+import { remapDbPaths } from './sqlite.js';
+import { findRunningAgents, type RunningAgent } from './processes.js';
+import { restoreBackup } from './restore.js';
 import type { Locations } from './locations.js';
 import { FORMAT_VERSION, type Manifest } from './manifest.js';
 import { PathRewriter, currentStyle, type Mapping } from './rewrite.js';
-import { encodeClaudeProjectDir, isMachineLocalClaudeKey } from './rules.js';
+import { encodeClaudeProjectDir, isMachineLocalClaudeKey, isSqliteFile, windowsNameProblem } from './rules.js';
 import { throttle, type ProgressFn } from './progress.js';
 
 export interface ImportOptions {
@@ -17,6 +24,18 @@ export interface ImportOptions {
   codex: boolean;
   log?: (msg: string) => void;
   onProgress?: ProgressFn;
+  /** Abort to stop. Once writing has started, the backup is restored before rejecting. */
+  signal?: AbortSignal;
+  /** Import even if Claude Code or Codex is running (they may overwrite or lock files). */
+  allowRunning?: boolean;
+}
+
+export class AgentsRunningError extends Error {
+  constructor(public readonly running: RunningAgent[]) {
+    const names = [...new Set(running.map((r) => (r.tool === 'claude' ? 'Claude Code' : 'Codex')))].join(' and ');
+    super(`${names} ${running.length > 1 ? 'are' : 'is'} running. Close ${running.length > 1 ? 'them' : 'it'} first, then import again.`);
+    this.name = 'AgentsRunningError';
+  }
 }
 
 export interface ProjectPlan {
@@ -33,23 +52,70 @@ export interface ImportPlan {
   /** Claude history folders whose original path is unknown; copied under their old name. */
   unknownClaudeProjects: string[];
   targets: { claudeDir?: string; claudeJson?: string; codexDir?: string };
+  /** Bundle files that can't be created on this OS (e.g. CON, trailing dot on Windows); they are skipped. */
+  invalidNames: { path: string; problem: string }[];
+  /** Up-front sizes for a free-space check. */
+  estimate: { writeBytes: number; backupBytes: number };
 }
 
 export interface ImportResult {
   plan: ImportPlan;
   backupDir: string | null;
   filesWritten: number;
+  /** Things that didn't fully work, e.g. a database whose paths could not be rewritten. */
+  warnings: string[];
 }
 
-/** Unpack a bundle into a temporary folder. Caller removes it. */
-export async function unpack(bundle: string): Promise<{ dir: string; manifest: Manifest }> {
+/** Unpack a bundle into a temporary folder and verify its checksums. Caller removes the folder. */
+export async function unpack(
+  bundle: string,
+  opts: { onProgress?: ProgressFn; signal?: AbortSignal } = {},
+): Promise<{ dir: string; manifest: Manifest }> {
+  const progress = throttle(opts.onProgress);
   const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-in-'));
   try {
-    await tar.x({ file: bundle, cwd: dir, strict: true });
-    const manifest = JSON.parse(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8')) as Manifest;
+    const bytesTotal = (await fsp.stat(bundle)).size;
+    let bytesDone = 0;
+    let entries = 0;
+    progress({ phase: 'unpack', done: 0, total: bytesTotal, bytesDone, bytesTotal });
+    const counter = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        bytesDone += chunk.length;
+        progress({ phase: 'unpack', done: bytesDone, total: bytesTotal, bytesDone, bytesTotal });
+        cb(null, chunk);
+      },
+    });
+    await pipeline(
+      fs.createReadStream(bundle),
+      counter,
+      tar.x({ cwd: dir, strict: true, onReadEntry: () => void entries++ }),
+      ...(opts.signal ? [{ signal: opts.signal }] : []),
+    );
+    let manifest: Manifest;
+    try {
+      manifest = JSON.parse(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8')) as Manifest;
+    } catch {
+      throw new Error('Not an agent-move bundle (manifest.json missing).');
+    }
     if (manifest.tool !== 'agent-move') throw new Error('Not an agent-move bundle (manifest.json missing or wrong).');
     if (manifest.format > FORMAT_VERSION)
       throw new Error(`Bundle format ${manifest.format} is newer than this agent-move supports. Update agent-move.`);
+    if (manifest.files) {
+      const bad: string[] = [];
+      for (const f of manifest.files) {
+        opts.signal?.throwIfAborted();
+        const abs = path.join(dir, ...f.path.split('/'));
+        try {
+          const st = await fsp.stat(abs);
+          if (st.size !== f.size || (await sha256File(abs)) !== f.sha256) bad.push(f.path);
+        } catch {
+          bad.push(f.path);
+        }
+      }
+      if (bad.length)
+        throw new Error(`The bundle is damaged: ${bad.length} file(s) are missing or changed (first: ${bad[0]}). Copy it again from the old computer.`);
+    }
+    progress({ phase: 'unpack', done: bytesTotal, total: bytesTotal, bytesDone: bytesTotal, bytesTotal });
     return { dir, manifest };
   } catch (e) {
     await fsp.rm(dir, { recursive: true, force: true });
@@ -87,11 +153,27 @@ export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<
     }
   }
   if (opts.codex && manifest.codex) for (const p of manifest.codex.projects) await add('codex', p);
+  const invalidNames: ImportPlan['invalidNames'] = [];
+  if (currentStyle() === 'win32') {
+    for (const f of manifest.files ?? []) {
+      const problem = windowsNameProblem(f.path);
+      if (problem) invalidNames.push({ path: f.path, problem });
+    }
+  }
+  const files = (manifest.files ?? []).filter(
+    (f) => (opts.claude && f.path.startsWith('claude/')) || (opts.codex && f.path.startsWith('codex/')),
+  );
+  const writeBytes = files.reduce((a, f) => a + f.size, 0);
+  let backupBytes = 0;
+  if (opts.claude && manifest.claude) backupBytes += (await sizeOf(loc.claudeDir)) + (await sizeOf(loc.claudeJson));
+  if (opts.codex && manifest.codex) backupBytes += await sizeOf(loc.codexDir);
   return {
     manifest,
     mappings,
     projects,
     unknownClaudeProjects,
+    invalidNames,
+    estimate: { writeBytes, backupBytes },
     targets: {
       ...(opts.claude && manifest.claude ? { claudeDir: loc.claudeDir } : {}),
       ...(opts.claude && manifest.claude?.hasClaudeJson ? { claudeJson: loc.claudeJson } : {}),
@@ -103,44 +185,68 @@ export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<
 export async function importBundle(bundle: string, loc: Locations, opts: ImportOptions): Promise<ImportResult> {
   const log = opts.log ?? (() => {});
   const progress = throttle(opts.onProgress);
-  progress({ phase: 'unpack', done: 0, total: 1 });
-  const { dir, manifest } = await unpack(bundle);
-  progress({ phase: 'unpack', done: 1, total: 1 });
+  const signal = opts.signal;
+  signal?.throwIfAborted();
+  const { dir, manifest } = await unpack(bundle, { onProgress: opts.onProgress, signal });
+  const warnings: string[] = [];
+  let backupDir: string | null = null;
+  let writing = false;
   try {
     const plan = await planImport(manifest, loc, opts);
-    if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0 };
+    if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings };
+
+    if (!opts.allowRunning) {
+      const running = await findRunningAgents();
+      if (running.length) throw new AgentsRunningError(running);
+    }
+    signal?.throwIfAborted();
 
     const rw = new PathRewriter(plan.mappings, currentStyle());
-    let backupDir: string | null = null;
     if (opts.backup) {
       progress({ phase: 'backup', done: 0, total: 1 });
       backupDir = await backupTargets(loc, plan);
       progress({ phase: 'backup', done: 1, total: 1 });
+      log(`Backed up existing files to ${backupDir}`);
     }
-    if (backupDir) log(`Backed up existing files to ${backupDir}`);
+    signal?.throwIfAborted();
+    writing = true;
 
+    const invalid = new Set(plan.invalidNames.map((n) => n.path));
+    for (const n of plan.invalidNames) warnings.push(`Skipped ${n.path}: ${n.problem}.`);
+    const sizes = new Map((manifest.files ?? []).map((f) => [f.path, f.size]));
     let filesWritten = 0;
+
+    const writeAll = async (tool: 'claude' | 'codex', bundleRoot: string, destRoot: string, mapRel: (rel: string) => string | null) => {
+      const { files } = await walk(path.join(dir, ...bundleRoot.split('/')), () => false);
+      const bytesTotal = files.reduce((a, f) => a + (sizes.get(`${bundleRoot}/${f.rel}`) ?? 0), 0);
+      let bytesDone = 0;
+      log(`Writing ${files.length} ${tool === 'claude' ? 'Claude Code' : 'Codex'} files to ${destRoot}`);
+      for (const [i, f] of files.entries()) {
+        signal?.throwIfAborted();
+        progress({ phase: 'write', tool, done: i, total: files.length, path: f.rel, bytesDone, bytesTotal });
+        bytesDone += sizes.get(`${bundleRoot}/${f.rel}`) ?? 0;
+        if (invalid.has(`${bundleRoot}/${f.rel}`)) continue;
+        const rel = mapRel(f.rel);
+        if (rel === null) continue;
+        const w = await writeTransformed(f.abs, path.join(destRoot, ...rel.split('/')), rw);
+        if (w) warnings.push(`${tool === 'claude' ? '~/.claude' : '~/.codex'}/${rel}: ${w}`);
+        filesWritten++;
+      }
+      progress({ phase: 'write', tool, done: files.length, total: files.length, bytesDone: bytesTotal, bytesTotal });
+    };
 
     // ---- Claude Code ----
     if (plan.targets.claudeDir) {
-      const src = path.join(dir, 'claude', 'config');
       const dirMap = new Map<string, string>();
       for (const p of manifest.claude!.projects) {
         if (p.path) dirMap.set(p.dir, encodeClaudeProjectDir(rw.rewrite(p.path)));
       }
-      const { files } = await walk(src, () => false);
-      log(`Writing ${files.length} Claude Code files to ${loc.claudeDir}`);
-      for (const [i, f] of files.entries()) {
-        progress({ phase: 'write', tool: 'claude', done: i, total: files.length, path: f.rel });
+      await writeAll('claude', 'claude/config', loc.claudeDir, (rel) => {
         // The state file is merged separately below so this machine's login is kept.
-        if (path.resolve(loc.claudeDir, ...f.rel.split('/')) === path.resolve(loc.claudeJson)) continue;
-        let rel = f.rel;
+        if (path.resolve(loc.claudeDir, ...rel.split('/')) === path.resolve(loc.claudeJson)) return null;
         const m = /^projects\/([^/]+)(\/.*)$/.exec(rel);
-        if (m && dirMap.has(m[1]!)) rel = `projects/${dirMap.get(m[1]!)}${m[2]}`;
-        await writeTransformed(f.abs, path.join(loc.claudeDir, ...rel.split('/')), rw);
-        filesWritten++;
-      }
-      progress({ phase: 'write', tool: 'claude', done: files.length, total: files.length });
+        return m && dirMap.has(m[1]!) ? `projects/${dirMap.get(m[1]!)}${m[2]}` : rel;
+      });
     }
     if (plan.targets.claudeJson) {
       const incoming = JSON.parse(await fsp.readFile(path.join(dir, 'claude', 'claude.json'), 'utf8')) as Record<string, unknown>;
@@ -158,18 +264,23 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     }
 
     // ---- Codex ----
-    if (plan.targets.codexDir) {
-      const src = path.join(dir, 'codex');
-      const { files } = await walk(src, () => false);
-      log(`Writing ${files.length} Codex files to ${loc.codexDir}`);
-      for (const [i, f] of files.entries()) {
-        progress({ phase: 'write', tool: 'codex', done: i, total: files.length, path: f.rel });
-        await writeTransformed(f.abs, path.join(loc.codexDir, ...f.rel.split('/')), rw);
-        filesWritten++;
+    if (plan.targets.codexDir) await writeAll('codex', 'codex', loc.codexDir, (rel) => rel);
+
+    return { plan, backupDir, filesWritten, warnings };
+  } catch (e) {
+    // A failed or cancelled import must not leave a half-written profile behind.
+    if (writing && backupDir) {
+      try {
+        const r = await restoreBackup(backupDir);
+        log(`Import stopped; restored the previous files (the partial import is kept in ${r.setAsideDir}).`);
+      } catch (re) {
+        throw new Error(
+          `Import failed (${(e as Error).message}) and the automatic restore also failed (${(re as Error).message}). ` +
+            `Your previous files are in ${backupDir}; run "agent-move undo ${backupDir}".`,
+        );
       }
-      progress({ phase: 'write', tool: 'codex', done: files.length, total: files.length });
     }
-    return { plan, backupDir, filesWritten };
+    throw e;
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }
@@ -188,9 +299,18 @@ export function mergeClaudeJson(existing: Record<string, unknown>, incoming: Rec
   return out;
 }
 
-async function writeTransformed(src: string, dest: string, rw: PathRewriter): Promise<void> {
-  if (rw.isEmpty) return copyFile(src, dest);
+/** Copy one file, rewriting paths inside it. Returns a warning if something couldn't be done. */
+async function writeTransformed(src: string, dest: string, rw: PathRewriter): Promise<string | void> {
+  const name = path.basename(src);
   const ext = path.extname(src).toLowerCase();
+  if (isSqliteFile(name)) {
+    await copyFile(src, dest);
+    if (rw.isEmpty) return;
+    const r = await remapDbPaths(dest, rw);
+    if (!r.ok) return `paths inside this database were not updated (${r.reason})`;
+    return;
+  }
+  if (rw.isEmpty) return copyFile(src, dest);
   if (ext === '.jsonl') {
     // Conversation history: only rewrite values that are whole paths (cwd, file_path, ...).
     return transformJsonl(src, dest, (v) => rw.rewriteJson(v, false));
@@ -206,7 +326,33 @@ async function writeTransformed(src: string, dest: string, rw: PathRewriter): Pr
       return copyFile(src, dest);
     }
   }
-  if (ext === '.toml') return writeFile(dest, rw.rewriteToml(await fsp.readFile(src, 'utf8')));
+  if (ext === '.toml') {
+    const text = await fsp.readFile(src, 'utf8');
+    const out = rw.rewriteToml(text);
+    if (out !== text) {
+      try {
+        parseToml(out);
+      } catch {
+        await copyFile(src, dest);
+        return 'paths were not updated because the rewritten file would not be valid TOML';
+      }
+    }
+    return writeFile(dest, out);
+  }
+  if (name === '.git' || name === 'gitdir' || name === 'commondir') {
+    // Git worktree pointers: "gitdir: /abs/path" or a bare path.
+    const text = await fsp.readFile(src, 'utf8');
+    const out = text
+      .split('\n')
+      .map((line) => {
+        const m = /^(gitdir:\s*)(.*?)(\r?)$/.exec(line);
+        if (m) return m[1] + rw.rewrite(m[2]!) + m[3];
+        const t = /^(.*?)(\r?)$/.exec(line)!;
+        return rw.rewrite(t[1]!) + t[2];
+      })
+      .join('\n');
+    return writeFile(dest, out);
+  }
   return copyFile(src, dest);
 }
 

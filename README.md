@@ -43,8 +43,10 @@ Then sign in: run `claude` and use `/login`, and run `codex login`.
 | Tool        | Copied                                                                                             | Left out                                                                                     |
 |-------------|----------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
 | Claude Code | `~/.claude/` (settings, CLAUDE.md, skills, agents, commands, plugins, hooks, project memory and history, todos) and `~/.claude.json` (projects, MCP servers, preferences) | `.credentials.json`, the `oauthAccount`/API key/user id fields of `~/.claude.json`, caches (`statsig`, `cache`, `cached*`), shell snapshots, IDE locks, running-session registry, logs |
-| Codex       | `~/.codex/` (`config.toml`, `AGENTS.md`, prompts, `sessions/`, `history.jsonl`)                   | `auth.json`, `log/`, temp files                                                              |
+| Codex       | `~/.codex/` (`config.toml`, `AGENTS.md`, prompts, `sessions/`, `history.jsonl`, `state_*.sqlite`) | `auth.json`, `auth.json.bak`, `.sandbox-secrets/`, `.sandbox*/`, `cache/`, `*-locks/`, `logs_*.sqlite`, `sandbox*.log`, `log/`, temp files |
 | Everywhere  |                                                                                                    | `*.key`, `*.pem`, `.env*`, `*.lock`, `node_modules`, `.git` (outside `plugins/`), symlinks   |
+
+Codex's SQLite databases are copied as a consistent snapshot (Node.js 22.5+), even while Codex runs, and paths stored inside them (`threads.cwd`, `rollout_path`, project roots) are rewritten on import. Earlier `*.agentmove.tgz` bundles inside a config folder are never packed again.
 
 Use `--no-history` to leave out conversation history and keep only setup and memory.
 
@@ -67,6 +69,10 @@ The import preview lists every project and flags paths that don't exist on the n
 
 ## Safety
 
+- Import refuses to run while Claude Code or Codex is open (they could overwrite or lock files). Close them first, or pass `--force`.
+- Every file in the bundle has a sha256 checksum; a damaged or truncated bundle is rejected before anything is written.
+- If an import fails or is cancelled partway, the backup is restored automatically.
+- Files that can't be read during export are listed instead of silently dropped, and files whose names Windows can't create are skipped with a warning.
 - Existing files are backed up to `~/.agent-move-backups/<timestamp>/` before import
   (`--no-backup` to skip), and `agent-move undo` puts them back. Undo moves the current files into the backup folder rather than deleting them. Files on the new computer that are not in the bundle are left alone.
 - The new computer's own login in `~/.claude.json` and `~/.codex/auth.json` is kept.
@@ -104,5 +110,6 @@ Also available: `detect(loc)` (what's on this computer, file counts and sizes, w
 ```sh
 npm install
 npm test        # builds with tsc and runs node:test
+node dist/src/cli.js --self-test   # synthetic export/import round trip (CI runs it from the packed tarball)
 node dist/src/cli.js --help
 ```

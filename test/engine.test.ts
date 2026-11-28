@@ -56,7 +56,7 @@ test('export and import report structured progress', async () => {
 
     const im: ProgressEvent[] = [];
     await importBundle(bundle, resolveLocations({ home: path.join(root, 'new') }, {}), {
-      maps: [], dryRun: false, backup: true, claude: true, codex: true, onProgress: (e) => im.push(e),
+      maps: [], dryRun: false, allowRunning: true, backup: true, claude: true, codex: true, onProgress: (e) => im.push(e),
     });
     assert.deepEqual([...new Set(im.map((e) => e.phase))], ['unpack', 'backup', 'write']);
     assert.ok(im.some((e) => e.phase === 'write' && e.tool === 'codex' && e.done === e.total));
@@ -76,7 +76,7 @@ test('undo restores the previous state and keeps the replaced files', async () =
     const newHome = path.join(root, 'new');
     await write(path.join(newHome, '.claude', 'CLAUDE.md'), 'mine');
     const loc = resolveLocations({ home: newHome }, {});
-    const res = await importBundle(bundle, loc, { maps: [], dryRun: false, backup: true, claude: true, codex: true });
+    const res = await importBundle(bundle, loc, { maps: [], dryRun: false, allowRunning: true, backup: true, claude: true, codex: true });
     assert.equal(await fs.readFile(path.join(newHome, '.claude', 'CLAUDE.md'), 'utf8'), 'rules');
 
     const backups = await listBackups(loc);

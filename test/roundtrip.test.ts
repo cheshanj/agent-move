@@ -83,7 +83,7 @@ test('export then import onto a machine with a different home and code folder', 
     const newLoc = resolveLocations({ home: newHome }, {});
     const out = await importBundle(bundle, newLoc, {
       maps: [{ from: path.join(oldHome, 'code'), to: path.join(newHome, 'work') }],
-      dryRun: false,
+      dryRun: false, allowRunning: true,
       backup: true,
       claude: true,
       codex: true,
@@ -144,7 +144,7 @@ test('--no-history keeps memory but drops transcripts', async () => {
     const bundle = path.join(root, 'b.tgz');
     await exportBundle(resolveLocations({ home: oldHome }, {}), { out: bundle, claude: true, codex: true, history: false });
     await importBundle(bundle, resolveLocations({ home: newHome }, {}), {
-      maps: [], dryRun: false, backup: false, claude: true, codex: true,
+      maps: [], dryRun: false, allowRunning: true, backup: false, claude: true, codex: true,
     });
     const projDirs = await fs.readdir(path.join(newHome, '.claude', 'projects'));
     assert.equal(projDirs.length, 1);
@@ -195,7 +195,7 @@ test('with CLAUDE_CONFIG_DIR the state file is never copied raw and the destinat
     const newCfg = path.join(root, 'new', 'cfg');
     await write(path.join(newCfg, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'new@example.com' } }));
     const newLoc = resolveLocations({ home: path.join(root, 'new') }, { CLAUDE_CONFIG_DIR: newCfg });
-    await importBundle(bundle, newLoc, { maps: [], dryRun: false, backup: false, claude: true, codex: false });
+    await importBundle(bundle, newLoc, { maps: [], dryRun: false, allowRunning: true, backup: false, claude: true, codex: false });
     const cj = JSON.parse(await read(path.join(newCfg, '.claude.json')));
     assert.equal(cj.oauthAccount.emailAddress, 'new@example.com');
     assert.equal(cj.numStartups, 2);

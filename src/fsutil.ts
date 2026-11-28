@@ -12,6 +12,8 @@ export interface WalkResult {
   files: Entry[];
   skipped: string[];
   symlinks: string[];
+  /** Folders that could not be read (permission denied, locked). */
+  errors: { rel: string; message: string }[];
 }
 
 export async function exists(p: string): Promise<boolean> {
@@ -25,12 +27,13 @@ export async function exists(p: string): Promise<boolean> {
 
 /** List regular files under root. `skip(rel, isDir)` prunes files and whole folders. */
 export async function walk(root: string, skip: (rel: string, isDir: boolean) => boolean): Promise<WalkResult> {
-  const out: WalkResult = { files: [], skipped: [], symlinks: [] };
+  const out: WalkResult = { files: [], skipped: [], symlinks: [], errors: [] };
   async function rec(dirAbs: string, dirRel: string): Promise<void> {
     let entries: fs.Dirent[];
     try {
       entries = await fsp.readdir(dirAbs, { withFileTypes: true });
-    } catch {
+    } catch (e) {
+      out.errors.push({ rel: dirRel || '.', message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
       return;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
@@ -114,4 +117,31 @@ export async function findCwdInJsonl(file: string, maxLines = 200): Promise<stri
 
 export function timestamp(d = new Date()): string {
   return d.toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
+}
+
+export async function sha256File(file: string): Promise<string> {
+  const { createHash } = await import('node:crypto');
+  const h = createHash('sha256');
+  await new Promise<void>((resolve, reject) => {
+    fs.createReadStream(file)
+      .on('data', (c) => h.update(c))
+      .on('end', () => resolve())
+      .on('error', reject);
+  });
+  return h.digest('hex');
+}
+
+/** Total size of regular files under a path (a file or folder). Missing paths are 0. */
+export async function sizeOf(p: string): Promise<number> {
+  let st: fs.Stats;
+  try {
+    st = await fsp.lstat(p);
+  } catch {
+    return 0;
+  }
+  if (st.isFile()) return st.size;
+  if (!st.isDirectory()) return 0;
+  let total = 0;
+  for (const e of await fsp.readdir(p).catch(() => [] as string[])) total += await sizeOf(path.join(p, e));
+  return total;
 }

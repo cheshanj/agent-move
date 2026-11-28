@@ -37,7 +37,14 @@ function follow(jobId, onProgress) {
     const es = new EventSource(`/api/jobs/${jobId}?t=${encodeURIComponent(token)}`);
     es.addEventListener('progress', (e) => onProgress(JSON.parse(e.data)));
     es.addEventListener('done', (e) => { es.close(); resolve(JSON.parse(e.data)); });
-    es.addEventListener('failed', (e) => { es.close(); reject(new Error(JSON.parse(e.data).message)); });
+    es.addEventListener('failed', (e) => {
+      es.close();
+      const d = JSON.parse(e.data);
+      const err = new Error(d.message);
+      err.name = d.name || 'Error';
+      err.running = d.running;
+      reject(err);
+    });
     es.onerror = () => { if (es.readyState === EventSource.CLOSED) reject(new Error('Lost contact with agent-move.')); };
   });
 }
@@ -73,6 +80,7 @@ const S = {
   imp: { file: '', label: '', isUpload: false, plan: null, rows: [], busy: false },
   impResult: null,
   undo: null,
+  info: null,
 };
 
 const FLOWS = {
@@ -87,6 +95,7 @@ const SCREEN_STEP = {
 function go(screen) {
   S.screen = screen;
   S.error = null;
+  S.info = null;
   render();
   $('.main')?.scrollTo?.(0, 0);
   window.scrollTo(0, 0);
@@ -134,7 +143,26 @@ const flowDiagram = (here) => `
   </div>`;
 
 const errorNote = () =>
-  S.error ? `<div class="note bad" role="alert">${ic('alert')}<span><b>That didn't work.</b> ${esc(S.error)}</span></div>` : '';
+  (S.info ? `<div class="note" role="status">${ic('undo')}<span>${esc(S.info)}</span></div>` : '') +
+  (S.error ? `<div class="note bad" role="alert">${ic('alert')}<span><b>That didn't work.</b> ${esc(S.error)}</span></div>` : '');
+
+const TOOLNAME = { claude: 'Claude Code', codex: 'Codex' };
+function runningNote(running, forImport) {
+  if (!running?.length) return '';
+  const names = [...new Set(running.map((r) => TOOLNAME[r.tool] || r.tool))];
+  const verb = names.length > 1 ? 'are' : 'is';
+  const short = (c) => (c.length > 90 ? c.slice(0, 87) + '…' : c);
+  return `<div class="note warn">${ic('alert')}<span><b>${esc(names.join(' and '))} ${verb} running on this computer.</b> ${
+    forImport
+      ? `Close every window and terminal using ${names.length > 1 ? 'them' : 'it'} before importing, or ${names.length > 1 ? 'they' : 'it'} may overwrite the imported files.`
+      : `Close ${names.length > 1 ? 'them' : 'it'} before you import here.`
+  }<ul class="left-out">${running.map((r) => `<li title="${esc(r.command)}">${esc(short(r.command))} (pid ${r.pid})</li>`).join('')}</ul></span></div>`;
+}
+
+function cancelRow() {
+  return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
+    <span class="num">${S.screen === 'exportRun' ? 'Cancelling removes the half-written file. Nothing else is touched.' : 'Cancelling puts your current files back as they were.'}</span></div>`;
+}
 
 function cmdRow(text, extra = '') {
   return `<div class="cmd"><span>${esc(text)}${extra}</span><button class="btn link" type="button" data-copy="${esc(text)}">${ic('copy')}Copy</button></div>`;
@@ -164,6 +192,7 @@ const views = {
           ${row('Codex', d?.codex, d ? tilde(d.codex.dir) : '')}
         </div>
       </div>
+      ${runningNote(S.state?.running, false)}
       ${S.state?.backups?.length ? `<p class="muted" style="font-size:13px">${ic('undo')} You imported here before. <button class="btn link small" type="button" data-go="undoPick">Undo an import</button></p>` : ''}
       ${errorNote()}`;
   },
@@ -184,7 +213,8 @@ const views = {
       <label class="pick ${found ? '' : 'disabled'}"><input type="checkbox" id="${id}" ${on && found ? 'checked' : ''} ${found ? '' : 'disabled'}>
         <span class="t"><b>${title}</b><span>${found ? desc : 'Not found on this computer'}</span></span><span class="num">${found ? meta : ''}</span></label>`;
     const free = S.state.freeBytes;
-    const lowSpace = free != null && free < bytes * 1.2;
+    // Export stages a copy before packing, so it needs about twice the size for a moment.
+    const lowSpace = free != null && free < bytes * 2.1;
     return `
       <header><h2>Choose what to move</h2><p>Everything found is selected. Untick what you want to leave behind.</p></header>
       <div class="rows">
@@ -207,7 +237,7 @@ const views = {
       <div class="field stack"><label class="label" for="out">Save to</label>
         <div class="path">${ic('folder')}<input id="out" value="${esc(tilde(e.out))}" spellcheck="false" autocomplete="off"></div>
         <span class="num">An existing file is never replaced; a number is added to the name instead.${free != null ? ` ${mb(free)} free on this drive.` : ''}</span>
-        ${lowSpace ? `<div class="note warn">${ic('alert')}<span><b>This drive may be too full.</b> The file needs about ${mb(bytes)}. Pick another drive or untick chat history.</span></div>` : ''}
+        ${lowSpace ? `<div class="note warn">${ic('alert')}<span><b>This drive may be too full.</b> Saving needs about ${mb(bytes * 2)} free while it works (${mb(bytes)} when done). Pick another drive or untick chat history.</span></div>` : ''}
       </div>
       ${errorNote()}
       <div class="actions"><button class="btn primary" type="button" id="do-export" ${files ? '' : 'disabled'}>${ic('bundle')}Save ${plural(files, 'file')} · ${mb(bytes)}</button><button class="btn link" type="button" data-go="home">Back</button></div>`;
@@ -217,7 +247,8 @@ const views = {
     return `
       <header><h2>Saving the file</h2><p>This takes a few seconds to a few minutes, depending on how much history you have.</p></header>
       ${progressBlock()}
-      <div class="path">${ic('folder')}<span>${esc(tilde(S.exp.out))}</span></div>`;
+      <div class="path">${ic('folder')}<span>${esc(tilde(S.exp.out))}</span></div>
+      ${cancelRow()}`;
   },
 
   exportDone() {
@@ -228,6 +259,7 @@ const views = {
       <header><h2>Saved. Now copy the file to your new computer.</h2><p>Use a USB drive, AirDrop, or a private cloud folder. It holds your chat history in plain form, so don't email it or post it anywhere.</p></header>
       ${flowDiagram('file')}
       <dl class="facts"><dt>File</dt><dd class="mono">${esc(tilde(r.out))}</dd><dt>Size</dt><dd>${mb(r.bytes)} · ${plural((m.claude?.fileCount || 0) + (m.codex?.fileCount || 0), 'file')}</dd><dt>Contains</dt><dd>${esc(parts.join(', '))}</dd></dl>
+      ${m.errors?.length ? `<div class="note warn">${ic('alert')}<span><b>${plural(m.errors.length, 'file')} couldn't be read and ${m.errors.length === 1 ? 'is' : 'are'} not in the file.</b><ul class="left-out">${m.errors.map((x) => `<li>${esc(tilde(x.path))}: ${esc(x.message)}</li>`).join('')}</ul></span></div>` : ''}
       ${m.warnings.length ? `<div class="note warn">${ic('alert')}<span><b>${plural(m.warnings.length, 'thing')} to know before you share this file:</b><ul>${m.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
       <div class="note">${ic('shield')}<details><summary><b>Left out on purpose:</b> login tokens, caches and per-machine state (${plural(r.skipped.length, 'item')}).</summary>
         <ul class="left-out">${r.skipped.map((s) => `<li>${esc(tilde(s))}</li>`).join('')}</ul></details></div>
@@ -281,15 +313,21 @@ const views = {
       ${rows.length - found ? `<div class="note warn">${ic('alert')}<span><b>${plural(rows.length - found, 'folder isn’t', 'folders aren’t')} on this computer yet.</b> Type where ${rows.length - found === 1 ? 'it lives' : 'they live'}, or import anyway and clone ${rows.length - found === 1 ? 'it' : 'them'} to that path later.</span></div>` : ''}` : ''}
       ${plan.unknownClaudeProjects.length ? `<p class="muted" style="font-size:13px">${plural(plan.unknownClaudeProjects.length, 'older Claude history folder')} with no known project path will be copied under ${plan.unknownClaudeProjects.length === 1 ? 'its' : 'their'} old name.</p>` : ''}
       ${m.warnings.length ? `<div class="note warn">${ic('alert')}<span><b>From the old computer:</b><ul>${m.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
-      <div class="note">${ic('shield')}<span>Your current files are backed up to <span class="mono">~/.agent-move-backups</span> first, so you can undo this.${S.imp.freeBytes != null ? ` ${mb(S.imp.freeBytes)} free here.` : ''}</span></div>
+      ${m.errors?.length ? `<div class="note warn">${ic('alert')}<span><b>This file is incomplete.</b> The old computer couldn't read ${plural(m.errors.length, 'file')}, so ${m.errors.length === 1 ? 'it isn\u2019t' : 'they aren\u2019t'} included.</span></div>` : ''}
+      ${plan.invalidNames?.length ? `<div class="note warn">${ic('alert')}<span><b>${plural(plan.invalidNames.length, 'file')} can't be created on this computer and will be skipped.</b><ul class="left-out">${plan.invalidNames.map((x) => `<li>${esc(x.path)}: ${esc(x.problem)}</li>`).join('')}</ul></span></div>` : ''}
+      ${runningNote(S.imp.running, true)}
+      ${needNote(plan, S.imp.freeBytes)}
       ${errorNote()}
-      <div class="actions"><button class="btn primary" type="button" id="do-import">${ic('import')}Import ${plural(files, 'file')}</button><button class="btn link" type="button" data-go="importOpen">Back</button></div>`;
+      <div class="actions"><button class="btn primary" type="button" id="do-import">${ic('import')}${S.imp.running?.length ? 'I closed them, import' : `Import ${plural(files, 'file')}`}</button>${
+        S.imp.running?.length ? `<button class="btn" type="button" id="import-anyway">Import anyway</button>` : ''
+      }<button class="btn link" type="button" data-go="importOpen">Back</button></div>`;
   },
 
   importRun() {
     return `
       <header><h2>Importing</h2><p>Backing up what's here, then writing the files from your old computer.</p></header>
-      ${progressBlock()}`;
+      ${progressBlock()}
+      ${cancelRow()}`;
   },
 
   importDone() {
@@ -304,6 +342,7 @@ const views = {
       <header><h2>Everything is in place. Sign in to finish.</h2><p>Login tokens were left on the old computer on purpose. You need to sign in once in each tool on this computer.</p></header>
       ${flowDiagram('new')}
       <div class="signin">${signins.join('')}</div>
+      ${r.warnings?.length ? `<div class="note warn">${ic('alert')}<span><b>Worth knowing:</b><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
       <dl class="facts"><dt>Written</dt><dd>${plural(r.filesWritten, 'file')}${rewritten ? `, ${plural(rewritten, 'project path')} rewritten` : ''}</dd>${r.backupDir ? `<dt>Backup</dt><dd class="mono">${esc(tilde(r.backupDir))}</dd>` : ''}</dl>
       ${S.undo?.done ? `<div class="note ok">${ic('undo')}<span><b>Import undone.</b> The files that were there before are back. What the import wrote is kept in <span class="mono">${esc(tilde(S.undo.done.setAsideDir))}</span>.</span></div>` : ''}
       ${S.undo?.done ? '' : S.imp.deleted ? `<div class="note ok">${ic('check')}<span>Deleted <span class="mono">${esc(tilde(S.imp.file))}</span>. Delete it from the old computer too.</span></div>`
@@ -329,6 +368,15 @@ const views = {
     return `<div class="closed"><h2>agent-move has stopped</h2><p class="muted">You can close this tab. To start again, run <span class="mono">npx agent-move</span> in a terminal.</p></div>`;
   },
 };
+
+function needNote(plan, free) {
+  const est = plan.estimate;
+  const need = est ? est.writeBytes + est.backupBytes : 0;
+  const low = est && free != null && free < need * 1.1;
+  return `<div class="note ${low ? 'warn' : ''}">${ic(low ? 'alert' : 'shield')}<span>${low ? '<b>This drive may be too full.</b> ' : ''}Your current files are backed up to <span class="mono">~/.agent-move-backups</span> first, so you can undo this.${
+    est ? ` Needs about ${mb(need)} free (${mb(est.writeBytes)} new files, ${mb(est.backupBytes)} backup)${free != null ? `; ${mb(free)} available` : ''}.` : free != null ? ` ${mb(free)} free here.` : ''
+  }</span></div>`;
+}
 
 function status(r) {
   return r.exists ? `<span class="pill ok">${ic('check')}Found</span>` : `<span class="pill warn">${ic('alert')}Not here yet</span>`;
@@ -378,13 +426,15 @@ async function doExport() {
   try {
     const { job, out } = await api('/api/export', { claude: S.exp.claude, codex: S.exp.codex, history: S.exp.history, out: S.exp.out });
     if (out) S.exp.out = out;
-    S.run = { last: null };
+    S.run = { last: null, job };
     go('exportRun');
     S.expResult = await follow(job, onProgress);
     go('exportDone');
   } catch (err) {
     S.screen = 'exportPick';
-    S.error = err.message;
+    if (err.name === 'AbortError') S.info = 'Saving was cancelled. The half-written file was removed.';
+    else S.error = err.message;
+    S.exp.out = S.state.defaultOut;
     render();
   }
 }
@@ -407,6 +457,7 @@ async function openBundle(file, label, isUpload) {
     const res = await api('/api/plan', { file });
     S.imp.plan = res.plan;
     S.imp.freeBytes = res.freeBytes;
+    S.imp.running = res.running;
     S.imp.rows = rowsFromPlan(res.plan);
     S.imp.busy = false;
     go('importReview');
@@ -459,18 +510,22 @@ function onRowEdit(i, value) {
   }, 250);
 }
 
-async function doImport() {
+async function doImport(allowRunning = false) {
   const maps = S.imp.rows.filter((r) => r.to.trim() && r.to.trim() !== r.planned).map((r) => ({ from: r.from, to: r.to.trim() }));
   try {
-    const { job } = await api('/api/import', { file: S.imp.file, maps });
-    S.run = { last: null };
+    const { job } = await api('/api/import', { file: S.imp.file, maps, allowRunning });
+    S.run = { last: null, job };
     go('importRun');
     S.impResult = await follow(job, onProgress);
     S.undo = null;
     go('importDone');
   } catch (err) {
     S.screen = 'importReview';
-    S.error = err.message;
+    S.error = null;
+    S.info = null;
+    if (err.name === 'AbortError') S.info = 'The import was cancelled. Your files are as they were before.';
+    else if (err.name === 'AgentsRunningError') S.imp.running = err.running;
+    else S.error = err.message;
     render();
   }
 }
@@ -539,6 +594,15 @@ document.addEventListener('click', async (e) => {
     case 'do-import':
       t.disabled = true;
       return doImport();
+    case 'import-anyway':
+      t.disabled = true;
+      return doImport(true);
+    case 'cancel-job':
+      if (!S.run?.job) return;
+      S.run.cancelling = true;
+      t.disabled = true;
+      t.textContent = 'Cancelling…';
+      return api(`/api/jobs/${S.run.job}/cancel`, {}).catch(() => {});
     case 'drop':
       return $('#picker').click();
     case 'open-path': {

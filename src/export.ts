@@ -2,15 +2,19 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as tar from 'tar';
-import { copyFile, exists, findCwdInJsonl, walk, writeFile } from './fsutil.js';
+import { copyFile, exists, findCwdInJsonl, sha256File, walk, writeFile, type Entry } from './fsutil.js';
+import { snapshotDb } from './sqlite.js';
+import { findRunningAgents } from './processes.js';
 import type { Locations } from './locations.js';
-import { FORMAT_VERSION, type ClaudeProject, type Manifest } from './manifest.js';
+import { FORMAT_VERSION, type BundleFile, type ClaudeProject, type Manifest } from './manifest.js';
 import { currentStyle } from './rewrite.js';
 import {
   CLAUDE_EXCLUDE_TOP,
   CODEX_EXCLUDE_TOP,
   codexProjectsFromToml,
   encodeClaudeProjectDir,
+  isSqliteFile,
+  SQLITE_SIDECAR,
   findSecretLikeKeys,
   findSecretLikeTomlKeys,
   sanitizeClaudeJson,
@@ -26,6 +30,8 @@ export interface ExportOptions {
   history: boolean;
   log?: (msg: string) => void;
   onProgress?: ProgressFn;
+  /** Abort to stop; the partial bundle and temp files are removed. */
+  signal?: AbortSignal;
 }
 
 export interface ExportResult {
@@ -48,9 +54,15 @@ const CODEX_HISTORY = (rel: string) =>
 export async function exportBundle(loc: Locations, opts: ExportOptions): Promise<ExportResult> {
   const log = opts.log ?? (() => {});
   const progress = throttle(opts.onProgress);
+  const signal = opts.signal;
+  signal?.throwIfAborted();
   const stage = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-'));
+  const outAbs = path.resolve(opts.out);
   const skipped: string[] = [];
   const warnings: string[] = [];
+  const errors: { path: string; message: string }[] = [];
+  let wroteOut = false;
+  const running = await findRunningAgents();
   try {
     const manifest: Manifest = {
       format: FORMAT_VERSION,
@@ -68,7 +80,14 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       claude: null,
       codex: null,
       warnings,
+      errors,
     };
+    for (const tool of new Set(running.map((r) => r.tool))) {
+      warnings.push(
+        `${tool === 'claude' ? 'Claude Code' : 'Codex'} was running during export; files it was writing may be slightly out of date.`,
+      );
+    }
+    const isOut = (abs: string) => path.resolve(abs) === outAbs;
 
     // ---- Claude Code ----
     const hasClaudeDir = await exists(loc.claudeDir);
@@ -80,15 +99,13 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
             shouldSkip(rel, CLAUDE_EXCLUDE_TOP, isDir) ||
             (!opts.history && CLAUDE_HISTORY(rel, isDir)) ||
             // With CLAUDE_CONFIG_DIR the state file lives inside the dir; it only travels sanitized.
-            (!isDir && path.resolve(loc.claudeDir, ...rel.split('/')) === path.resolve(loc.claudeJson)),
+            (!isDir && path.resolve(loc.claudeDir, ...rel.split('/')) === path.resolve(loc.claudeJson)) ||
+            (!isDir && isOut(path.join(loc.claudeDir, rel))),
           )
-        : { files: [], skipped: [], symlinks: [] };
+        : { files: [], skipped: [], symlinks: [], errors: [] };
+      errors.push(...w.errors.map((e) => ({ path: `~/.claude/${e.rel}`, message: e.message })));
       skipped.push(...w.skipped.map((s) => `claude: ${s}`), ...w.symlinks.map((s) => `claude: ${s} (symlink)`));
-      for (const [i, f] of w.files.entries()) {
-        progress({ phase: 'collect', tool: 'claude', done: i, total: w.files.length, path: f.rel });
-        await copyFile(f.abs, path.join(stage, 'claude', 'config', ...f.rel.split('/')));
-      }
-      progress({ phase: 'collect', tool: 'claude', done: w.files.length, total: w.files.length });
+      w.files = await collect('claude', '~/.claude', w.files, path.join(stage, 'claude', 'config'));
 
       let claudeJson: Record<string, unknown> | null = null;
       if (hasClaudeJson) {
@@ -119,14 +136,15 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       log(`Collecting Codex from ${loc.codexDir}`);
       const w = await walk(
         loc.codexDir,
-        (rel, isDir) => shouldSkip(rel, CODEX_EXCLUDE_TOP, isDir) || (!opts.history && CODEX_HISTORY(rel)),
+        (rel, isDir) =>
+          shouldSkip(rel, CODEX_EXCLUDE_TOP, isDir) ||
+          (!opts.history && CODEX_HISTORY(rel)) ||
+          (!isDir && isOut(path.join(loc.codexDir, rel))),
       );
+      errors.push(...w.errors.map((e) => ({ path: `~/.codex/${e.rel}`, message: e.message })));
       skipped.push(...w.skipped.map((s) => `codex: ${s}`), ...w.symlinks.map((s) => `codex: ${s} (symlink)`));
-      for (const [i, f] of w.files.entries()) {
-        progress({ phase: 'collect', tool: 'codex', done: i, total: w.files.length, path: f.rel });
-        await copyFile(f.abs, path.join(stage, 'codex', ...f.rel.split('/')));
-      }
-      progress({ phase: 'collect', tool: 'codex', done: w.files.length, total: w.files.length });
+      const codexRunning = running.some((r) => r.tool === 'codex');
+      w.files = await collect('codex', '~/.codex', w.files, path.join(stage, 'codex'), codexRunning);
       let projects: string[] = [];
       const cfg = w.files.find((f) => f.rel === 'config.toml');
       if (cfg) {
@@ -144,17 +162,115 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       );
     }
 
+    // Checksums for every staged file, verified on import.
+    const staged = await walk(stage, () => false);
+    const files: BundleFile[] = [];
+    for (const f of staged.files) {
+      signal?.throwIfAborted();
+      const st = await fsp.stat(f.abs);
+      files.push({ path: f.rel, size: st.size, sha256: await sha256File(f.abs) });
+    }
+    manifest.files = files;
+    if (errors.length) warnings.push(`${errors.length} file(s) or folder(s) could not be read; the bundle is incomplete.`);
+
     await writeFile(path.join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2));
-    await fsp.mkdir(path.dirname(path.resolve(opts.out)), { recursive: true });
+    await fsp.mkdir(path.dirname(outAbs), { recursive: true });
     const top = ['manifest.json', ...(manifest.claude ? ['claude'] : []), ...(manifest.codex ? ['codex'] : [])];
-    progress({ phase: 'pack', done: 0, total: 1 });
-    await tar.c({ gzip: true, file: opts.out, cwd: stage, portable: true }, top);
-    progress({ phase: 'pack', done: 1, total: 1 });
+    const bytesTotal = files.reduce((a, f) => a + f.size, 0);
+    const sizes = new Map(files.map((f) => [f.path, f.size]));
+    let packed = 0;
+    let done = 0;
+    progress({ phase: 'pack', done: 0, total: files.length, bytesDone: 0, bytesTotal });
+    wroteOut = true;
+    await tar.c(
+      {
+        gzip: true,
+        file: outAbs,
+        cwd: stage,
+        portable: true,
+        onWriteEntry: (entry) => {
+          signal?.throwIfAborted();
+          const size = sizes.get(entry.path.replace(/^\.\//, ''));
+          if (size === undefined) return;
+          packed += size;
+          done++;
+          progress({ phase: 'pack', done, total: files.length, path: entry.path, bytesDone: packed, bytesTotal });
+        },
+      },
+      top,
+    );
+    progress({ phase: 'pack', done: files.length, total: files.length, bytesDone: bytesTotal, bytesTotal });
     // The bundle holds private history: keep it readable by the owner only.
-    await fsp.chmod(opts.out, 0o600).catch(() => {});
-    return { out: path.resolve(opts.out), manifest, skipped };
+    await fsp.chmod(outAbs, 0o600).catch(() => {});
+    return { out: outAbs, manifest, skipped };
+  } catch (e) {
+    if (wroteOut) await fsp.rm(outAbs, { force: true });
+    throw e;
   } finally {
     await fsp.rm(stage, { recursive: true, force: true });
+  }
+
+  /**
+   * Copy files into the stage. SQLite databases are snapshotted (their -wal/-shm
+   * sidecars are then left out). Unreadable files are recorded, not fatal.
+   * Returns the files that were copied.
+   */
+  async function collect(tool: 'claude' | 'codex', label: string, input: Entry[], destRoot: string, appRunning = false): Promise<Entry[]> {
+    log(`Copying ${input.length} files from ${label}`);
+    const sized: (Entry & { size: number })[] = [];
+    for (const f of input) {
+      try {
+        sized.push({ ...f, size: (await fsp.stat(f.abs)).size });
+      } catch (e) {
+        errors.push({ path: `${label}/${f.rel}`, message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
+      }
+    }
+    const snapshotted = new Set<string>();
+    const bytesTotal = sized.reduce((a, f) => a + f.size, 0);
+    let bytesDone = 0;
+    const copied: Entry[] = [];
+    for (const [i, f] of sized.entries()) {
+      signal?.throwIfAborted();
+      progress({ phase: 'collect', tool, done: i, total: sized.length, path: f.rel, bytesDone, bytesTotal });
+      const dest = path.join(destRoot, ...f.rel.split('/'));
+      const side = SQLITE_SIDECAR.exec(f.rel);
+      if (side && snapshotted.has(side[1]!)) {
+        skipped.push(`${tool}: ${f.rel} (database sidecar, included in snapshot)`);
+        bytesDone += f.size;
+        continue;
+      }
+      try {
+        if (isSqliteFile(f.rel)) {
+          await fsp.mkdir(path.dirname(dest), { recursive: true });
+          if (await snapshotDb(f.abs, dest)) {
+            snapshotted.add(f.rel);
+          } else {
+            await copyFile(f.abs, dest);
+            if (appRunning)
+              warnings.push(`${label}/${f.rel} was copied while ${tool === 'codex' ? 'Codex' : 'Claude Code'} was running and may be inconsistent. Close it and export again to be safe.`);
+          }
+        } else {
+          await copyFile(f.abs, dest);
+        }
+        copied.push(f);
+      } catch (e) {
+        errors.push({ path: `${label}/${f.rel}`, message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
+      }
+      bytesDone += f.size;
+    }
+    // Sidecars normally sort after their database; this catches any copied before it.
+    for (const db of snapshotted) {
+      for (const suffix of ['-wal', '-shm', '-journal']) {
+        const p = path.join(destRoot, ...(db + suffix).split('/'));
+        if (await exists(p)) {
+          await fsp.rm(p, { force: true });
+          const idx = copied.findIndex((c) => c.rel === db + suffix);
+          if (idx >= 0) copied.splice(idx, 1);
+        }
+      }
+    }
+    progress({ phase: 'collect', tool, done: sized.length, total: sized.length, bytesDone: bytesTotal, bytesTotal });
+    return copied;
   }
 }
 
