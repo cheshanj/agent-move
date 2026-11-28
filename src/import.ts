@@ -71,10 +71,13 @@ export interface ImportResult {
 /** Unpack a bundle into a temporary folder and verify its checksums. Caller removes the folder. */
 export async function unpack(
   bundle: string,
-  opts: { onProgress?: ProgressFn; signal?: AbortSignal } = {},
+  opts: { onProgress?: ProgressFn; signal?: AbortSignal; /** Where to unpack; defaults to the OS temp folder. */ parentDir?: string } = {},
 ): Promise<{ dir: string; manifest: Manifest }> {
   const progress = throttle(opts.onProgress);
-  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-in-'));
+  const parent = opts.parentDir ?? os.tmpdir();
+  // mkdir returns the first folder it created, so a failed unpack can remove only what it made.
+  const createdParent = await fsp.mkdir(parent, { recursive: true });
+  const dir = await fsp.mkdtemp(path.join(parent, opts.parentDir ? '.agent-move-unpack-' : 'agent-move-in-'));
   try {
     const bytesTotal = (await fsp.stat(bundle)).size;
     let bytesDone = 0;
@@ -122,6 +125,7 @@ export async function unpack(
     return { dir, manifest };
   } catch (e) {
     await fsp.rm(dir, { recursive: true, force: true });
+    if (createdParent) await fsp.rm(createdParent, { recursive: true, force: true });
     throw e;
   }
 }
@@ -190,7 +194,14 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
   const progress = throttle(opts.onProgress);
   const signal = opts.signal;
   signal?.throwIfAborted();
-  const { dir, manifest } = await unpack(bundle, { onProgress: opts.onProgress, signal });
+  if (opts.dryRun) {
+    // A preview needs only the manifest: read it without unpacking everything.
+    const manifest = await readManifest(bundle, signal);
+    const plan = await planImport(manifest, loc, opts);
+    return { plan, backupDir: null, filesWritten: 0, warnings: [], backedUp: [] };
+  }
+  // Unpack next to the destination (same drive), so files can be moved into place instead of copied.
+  const { dir, manifest } = await unpack(bundle, { onProgress: opts.onProgress, signal, parentDir: loc.home });
   const warnings: string[] = [];
   let backupDir: string | null = null;
   const backedUp: string[] = [];
@@ -239,7 +250,7 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
         }
         const rel = mapRel(f.rel);
         if (rel === null) continue;
-        const w = await writeTransformed(f.abs, path.join(destRoot, ...rel.split('/')), rw);
+        const w = await writeTransformed(f.abs, path.join(destRoot, ...rel.split('/')), rw, true);
         if (w) warnings.push(`${tool === 'claude' ? '~/.claude' : '~/.codex'}/${rel}: ${w}`);
         filesWritten++;
       }
@@ -322,17 +333,27 @@ function fillBlanks(incoming: unknown, existing: unknown): unknown {
 }
 
 /** Copy one file, rewriting paths inside it. Returns a warning if something couldn't be done. */
-async function writeTransformed(src: string, dest: string, rw: PathRewriter): Promise<string | void> {
+async function writeTransformed(src: string, dest: string, rw: PathRewriter, consume = false): Promise<string | void> {
+  try {
+    return await writeTransformedInner(src, dest, rw, consume);
+  } finally {
+    // The unpacked copy is no longer needed; free the space as we go.
+    if (consume) await fsp.rm(src, { force: true }).catch(() => {});
+  }
+}
+
+async function writeTransformedInner(src: string, dest: string, rw: PathRewriter, consume: boolean): Promise<string | void> {
   const name = path.basename(src);
+  const place = consume ? moveFile : copyFile;
   const ext = path.extname(src).toLowerCase();
   if (isSqliteFile(name)) {
-    await copyFile(src, dest);
+    await place(src, dest);
     if (rw.isEmpty) return;
     const r = await remapDbPaths(dest, rw);
     if (!r.ok) return `paths inside this database were not updated (${r.reason})`;
     return;
   }
-  if (rw.isEmpty) return copyFile(src, dest);
+  if (rw.isEmpty) return place(src, dest);
   if (ext === '.jsonl') {
     // Conversation history: only rewrite values that are whole paths (cwd, file_path, ...).
     return transformJsonl(src, dest, (v) => rw.rewriteJson(v, false));
@@ -347,7 +368,7 @@ async function writeTransformed(src: string, dest: string, rw: PathRewriter): Pr
       const out = JSON.stringify(r) === JSON.stringify(v) ? text : JSON.stringify(r, null, indent) + (text.endsWith('\n') ? '\n' : '');
       return writeFile(dest, out);
     } catch {
-      return copyFile(src, dest);
+      return place(src, dest);
     }
   }
   if (ext === '.toml') {
@@ -377,7 +398,41 @@ async function writeTransformed(src: string, dest: string, rw: PathRewriter): Pr
       .join('\n');
     return writeFile(dest, out);
   }
-  return copyFile(src, dest);
+  return place(src, dest);
+}
+
+/** Move a file into place (same drive), falling back to a copy. */
+async function moveFile(src: string, dest: string): Promise<void> {
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+  try {
+    await fsp.rename(src, dest);
+  } catch {
+    await copyFile(src, dest);
+  }
+}
+
+/** Read just the manifest from a bundle (it may be the first or the last entry). */
+export async function readManifest(bundle: string, signal?: AbortSignal): Promise<Manifest> {
+  let text: string | null = null;
+  await pipeline(
+    fs.createReadStream(bundle),
+    tar.t({
+      maxDecompressionRatio: 1e9,
+      onReadEntry: (e) => {
+        if (e.path !== 'manifest.json') return e.resume();
+        const chunks: Buffer[] = [];
+        e.on('data', (c: Buffer) => chunks.push(c));
+        e.on('end', () => (text = Buffer.concat(chunks).toString('utf8')));
+      },
+    }),
+    ...(signal ? [{ signal }] : []),
+  );
+  if (text === null) throw new Error('Not an agent-move bundle (manifest.json missing).');
+  const manifest = JSON.parse(text) as Manifest;
+  if (manifest.tool !== 'agent-move') throw new Error('Not an agent-move bundle (manifest.json missing or wrong).');
+  if (manifest.format > FORMAT_VERSION)
+    throw new Error(`Bundle format ${manifest.format} is newer than this agent-move supports. Update agent-move.`);
+  return manifest;
 }
 
 export const BACKUP_INFO = 'backup.json';

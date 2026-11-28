@@ -145,3 +145,50 @@ test('URL-style Windows paths moving to a Mac drop the extra slash', () => {
   const rw = new PathRewriter([{ from: 'C:\\Users\\cp', to: '/Users/cp' }], 'posix');
   assert.equal(rw.rewriteEmbedded('file:local:/C:/Users/cp/a.ts'), 'file:local:/Users/cp/a.ts');
 });
+
+test('env-var placeholders in plugin .mcp.json are neither flagged nor blanked; real keys are', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-rw-'));
+  try {
+    await write(path.join(root, '.claude', 'plugins', 'gh', '.mcp.json'), JSON.stringify({
+      github: { headers: { Authorization: 'Bearer ${GITHUB_TOKEN}' } },
+      other: { env: { API_KEY: 'real-key' } },
+    }));
+    const bundle = path.join(root, 'b.tgz');
+    const res = await exportBundle(resolveLocations({ home: root }, {}), { out: bundle, claude: true, codex: false, history: true });
+    assert.deepEqual(res.manifest.warnings.filter((w) => /secret-looking/.test(w)), []);
+    assert.deepEqual(res.manifest.strippedSecrets, ['~/.claude/plugins/gh/.mcp.json mcpServers.other.env.API_KEY']);
+    const x = path.join(root, 'x');
+    await fs.mkdir(x);
+    await tar.x({ file: bundle, cwd: x });
+    const j = JSON.parse(await fs.readFile(path.join(x, 'claude', 'config', 'plugins', 'gh', '.mcp.json'), 'utf8'));
+    assert.equal(j.github.headers.Authorization, 'Bearer ${GITHUB_TOKEN}');
+    assert.equal(j.other.env.API_KEY, '');
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('import unpacks next to the destination and leaves nothing behind', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-rw-'));
+  try {
+    await write(path.join(root, 'old', '.claude', 'big.bin'), 'x'.repeat(100000));
+    const bundle = path.join(root, 'b.tgz');
+    await exportBundle(resolveLocations({ home: path.join(root, 'old') }, {}), { out: bundle, claude: true, codex: false, history: true });
+    const newHome = path.join(root, 'new');
+    const seen = new Set<string>();
+    await importBundle(bundle, resolveLocations({ home: newHome }, {}), {
+      maps: [], dryRun: false, allowRunning: true, backup: true, claude: true, codex: false,
+      onProgress: async () => { for (const n of await fs.readdir(newHome).catch(() => [])) seen.add(n); },
+    });
+    assert.equal((await fs.readFile(path.join(newHome, '.claude', 'big.bin'), 'utf8')).length, 100000);
+    const left = (await fs.readdir(newHome)).filter((n) => n.startsWith('.agent-move-unpack-'));
+    assert.deepEqual(left, []);
+    const preview = await importBundle(bundle, resolveLocations({ home: path.join(root, 'p') }, {}), {
+      maps: [], dryRun: true, backup: true, claude: true, codex: false,
+    });
+    assert.equal(preview.plan.manifest.claude?.fileCount, 1);
+    await assert.rejects(fs.access(path.join(root, 'p')), 'a preview writes nothing');
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

@@ -75,6 +75,9 @@ const CLAUDE_JSON_DROP = [
 const SECRET_KEY_RE = /token|api_?key|secret|passw(or)?d|credential|bearer|authorization|private_?key/i;
 /** Names that mention a secret but hold none: dates, counts, env var names, file paths. */
 const NOT_SECRET_RE = /(date|_at|At|count|env_?var|EnvVar|url|uri|path|file|enabled|type|expiry|expires|helper)$/i;
+/** A value that only references an environment variable, e.g. "Bearer ${GITHUB_TOKEN}" or "$env:KEY". */
+export const isPlaceholder = (v: string) => /\$\{[^}]+\}|\$env:\w+|^\$[A-Z_][A-Z0-9_]*$|%[A-Z_][A-Z0-9_]*%/i.test(v);
+
 export const isSecretKey = (k: string) => SECRET_KEY_RE.test(k) && !NOT_SECRET_RE.test(k);
 
 export interface SanitizeResult {
@@ -107,7 +110,7 @@ export function findSecretLikeKeys(value: unknown, prefix = ''): string[] {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     for (const [k, v] of Object.entries(value)) {
       const p = prefix ? `${prefix}.${k}` : k;
-      if (typeof v === 'string' && v.length > 0 && isSecretKey(k)) hits.push(p);
+      if (typeof v === 'string' && v.length > 0 && isSecretKey(k) && !isPlaceholder(v)) hits.push(p);
       else hits.push(...findSecretLikeKeys(v, p));
     }
   } else if (Array.isArray(value)) {
@@ -197,7 +200,7 @@ export function stripMcpSecretsJson(value: unknown): { value: unknown; stripped:
     for (const [k, x] of Object.entries(v)) {
       const here = [...pathParts, k];
       const mcp = inMcp || k === 'mcpServers';
-      if (mcp && typeof x === 'string' && x.length > 0 && isSecretKey(k) && !/^\$\{[^}]+\}$/.test(x)) {
+      if (mcp && typeof x === 'string' && x.length > 0 && isSecretKey(k) && !isPlaceholder(x)) {
         out[k] = '';
         stripped.push(here.join('.'));
       } else out[k] = walk(x, here, mcp);
@@ -220,7 +223,7 @@ export function stripMcpSecretsToml(text: string): { text: string; stripped: str
     if (!/^mcp_servers\./.test(section) || /^\s*#/.test(line)) return line;
     return line.replace(/([A-Za-z0-9_\-]+|"[^"\n]+")(\s*=\s*)("(?:[^"\\\n]|\\.)*"|'[^'\n]*')/g, (whole, key: string, eq: string, val: string) => {
       const k = key.replace(/"/g, '');
-      if (!isSecretKey(k) || val.length <= 2 || /^["']\$\{[^}]+\}["']$/.test(val)) return whole;
+      if (!isSecretKey(k) || val.length <= 2 || isPlaceholder(val)) return whole;
       stripped.push(`${section}.${k}`);
       return `${key}${eq}""`;
     });
