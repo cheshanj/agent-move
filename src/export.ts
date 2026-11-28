@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import os from 'node:os';
 import path from 'node:path';
 import * as tar from 'tar';
@@ -182,14 +184,12 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     let done = 0;
     progress({ phase: 'pack', done: 0, total: files.length, bytesDone: 0, bytesTotal });
     wroteOut = true;
-    await tar.c(
+    const packer = tar.c(
       {
         gzip: true,
-        file: outAbs,
         cwd: stage,
         portable: true,
         onWriteEntry: (entry) => {
-          signal?.throwIfAborted();
           const size = sizes.get(entry.path.replace(/^\.\//, ''));
           if (size === undefined) return;
           packed += size;
@@ -199,12 +199,14 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       },
       top,
     );
+    // pipeline() closes the output file on abort, so it can be removed (Windows keeps open files locked).
+    await pipeline(packer as unknown as NodeJS.ReadableStream, fs.createWriteStream(outAbs), ...(signal ? [{ signal }] : []));
     progress({ phase: 'pack', done: files.length, total: files.length, bytesDone: bytesTotal, bytesTotal });
     // The bundle holds private history: keep it readable by the owner only.
     await fsp.chmod(outAbs, 0o600).catch(() => {});
     return { out: outAbs, manifest, skipped };
   } catch (e) {
-    if (wroteOut) await fsp.rm(outAbs, { force: true });
+    if (wroteOut) await fsp.rm(outAbs, { force: true, maxRetries: 10, retryDelay: 50 });
     throw e;
   } finally {
     await fsp.rm(stage, { recursive: true, force: true });
