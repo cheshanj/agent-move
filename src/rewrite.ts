@@ -55,6 +55,12 @@ export class PathRewriter {
   /** Rewrite `s` if it is a path at or below a mapped prefix; otherwise return it unchanged. */
   rewrite(s: string): string {
     if (s.length < 2) return s;
+    // Windows long-path prefixes: \\?\C:\x and \\?\UNC\server\share
+    if (s.startsWith('\\\\?\\')) {
+      const bare = s.startsWith('\\\\?\\UNC\\') ? '\\\\' + s.slice(8) : s.slice(4);
+      const r = this.rewrite(bare);
+      return r === bare ? s : r;
+    }
     const style = detectStyle(s);
     if (!style) return s;
     for (const m of this.mappings) {
@@ -128,8 +134,9 @@ export class PathRewriter {
    */
   rewriteToml(text: string): string {
     return text.replace(
-      /"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'/g,
-      (whole, basic: string | undefined, literal: string | undefined) => {
+      /(#[^\n]*)|"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'/g,
+      (whole, comment: string | undefined, basic: string | undefined, literal: string | undefined) => {
+        if (comment !== undefined) return whole; // comments are left alone
         if (literal !== undefined) {
           const r = this.rewriteEmbedded(literal);
           return r === literal ? whole : r.includes("'") ? `"${escapeBasic(r)}"` : `'${r}'`;

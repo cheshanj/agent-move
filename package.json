@@ -16,7 +16,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/rewrite.test.js dist/test/roundtrip.test.js dist/test/library.test.js dist/test/engine.test.js",
+    "test": "npm run build && node --test dist/test/rewrite.test.js dist/test/roundtrip.test.js dist/test/library.test.js dist/test/engine.test.js dist/test/lessons.test.js",
     "prepare": "npm run build"
   },
   "engines": {
@@ -30,10 +30,11 @@
     "backup"
   ],
   "dependencies": {
+    "smol-toml": "1.3.4",
     "tar": "^7.4.3"
   },
   "devDependencies": {
-    "@types/node": "^20.17.0",
+    "@types/node": "^22.15.30",
     "typescript": "^5.6.3"
   }
 }

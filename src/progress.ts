@@ -8,6 +8,9 @@ export interface ProgressEvent {
   total: number;
   /** '/'-separated path relative to the tool's folder, for per-file phases. */
   path?: string;
+  /** Byte counts, where known (collect, pack, unpack, write). */
+  bytesDone?: number;
+  bytesTotal?: number;
 }
 
 export type ProgressFn = (e: ProgressEvent) => void;

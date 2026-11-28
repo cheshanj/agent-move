@@ -19,10 +19,18 @@ export const CLAUDE_EXCLUDE_TOP = new Set([
 /** Top-level entries in ~/.codex that are never copied. */
 export const CODEX_EXCLUDE_TOP = new Set([
   'auth.json', // login tokens / API key
+  'auth.json.bak', // older copy of the same
+  '.sandbox-secrets', // sandbox credentials
+  '.sandbox',
+  '.sandbox-bin',
+  'cache',
   'log', // logs
   'tmp',
   '.tmp',
 ]);
+
+/** Top-level Codex names matched by pattern: lock folders, log databases, sandbox logs, guards. */
+const CODEX_EXCLUDE_TOP_PATTERN = /^(.*-locks|logs_\d+\.sqlite.*|sandbox.*\.log|\.codex-provisioning-.*\.guard)$/;
 
 /** File names that look like secrets anywhere in the tree. */
 const SECRET_FILE = /(^|\/)(\.env(\..*)?|[^/]*\.(key|pem|p12|pfx))$/i;
@@ -33,10 +41,13 @@ const SKIP_DIR_ANYWHERE = new Set(['node_modules', '.git']);
 export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean): boolean {
   const parts = rel.split('/');
   if (excludeTop.has(parts[0]!)) return true;
+  if (excludeTop === CODEX_EXCLUDE_TOP && CODEX_EXCLUDE_TOP_PATTERN.test(parts[0]!)) return true;
   const name = parts[parts.length - 1]!;
   if (isDir && SKIP_DIR_ANYWHERE.has(name) && !rel.startsWith('plugins/')) return true;
   if (!isDir && SECRET_FILE.test(rel)) return true;
   if (!isDir && /\.lock$/.test(name)) return true;
+  // Earlier agent-move bundles saved inside a config folder must not be packed again.
+  if (!isDir && /\.agentmove\.tgz$/i.test(name)) return true;
   return false;
 }
 
@@ -139,4 +150,20 @@ export function codexProjectsFromToml(text: string): string[] {
   return [...text.matchAll(/^\s*\[projects\.(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\]/gm)].map((m) =>
     m[1] !== undefined ? m[1].replace(/\\\\/g, '\\') : m[2]!,
   );
+}
+
+/** SQLite databases get a consistent snapshot; their sidecar files are not copied. */
+export const isSqliteFile = (rel: string) => /\.(sqlite3?|db)$/i.test(rel);
+export const SQLITE_SIDECAR = /^(.*)-(wal|shm|journal)$/i;
+
+const WIN_RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\..*)?$/i;
+
+/** Why a '/'-separated relative path can't be created on Windows, or null if it can. */
+export function windowsNameProblem(rel: string): string | null {
+  for (const part of rel.split('/')) {
+    if (WIN_RESERVED.test(part)) return `"${part}" is a reserved name on Windows`;
+    if (/[<>:"|?*\\\u0000-\u001f]/.test(part)) return `"${part}" contains a character Windows doesn't allow`;
+    if (/[ .]$/.test(part)) return `"${part}" ends with a space or dot`;
+  }
+  return null;
 }
