@@ -13,6 +13,9 @@ async function write(p: string, data: string) {
   await fs.writeFile(p, data);
 }
 const read = (p: string) => fs.readFile(p, 'utf8');
+/** Paths written into config on this OS use its own separators. */
+const nat = (s: string) => (process.platform === 'win32' ? s.replace(/\//g, '\\') : s);
+const tomlStr = (s: string) => s.replace(/\\/g, '\\\\');
 const exists = (p: string) => fs.access(p).then(() => true, () => false);
 
 async function makeOldMachine(home: string) {
@@ -49,7 +52,7 @@ async function makeOldMachine(home: string) {
   const x = path.join(home, '.codex');
   await write(path.join(x, 'auth.json'), '{"OPENAI_API_KEY":"sk-SECRET"}');
   await write(path.join(x, 'AGENTS.md'), 'codex rules');
-  await write(path.join(x, 'config.toml'), `model = "gpt-5"\n\n[projects."${proj}"]\ntrust_level = "trusted"\n`);
+  await write(path.join(x, 'config.toml'), `model = "gpt-5"\n\n[projects."${tomlStr(proj)}"]\ntrust_level = "trusted"\n`);
   await write(
     path.join(x, 'sessions', '2026', '11', '01', 'rollout-1.jsonl'),
     JSON.stringify({ type: 'session_meta', payload: { cwd: proj } }) + '\n',
@@ -102,7 +105,7 @@ test('export then import onto a machine with a different home and code folder', 
 
     // Hook path rewritten (home mapping).
     const settings = JSON.parse(await read(path.join(nc, 'settings.json')));
-    assert.equal(settings.hooks.Stop[0].command, `node ${newHome}/.claude/hooks/done.js`);
+    assert.equal(settings.hooks.Stop[0].command, `node ${nat(`${newHome}/.claude/hooks/done.js`)}`);
 
     // Project history folder renamed and cwd rewritten.
     const newEnc = encodeClaudeProjectDir(newProj);
@@ -112,7 +115,7 @@ test('export then import onto a machine with a different home and code folder', 
     const first = JSON.parse(lines[0]!);
     assert.equal(first.cwd, newProj);
     assert.equal(first.message.content, `look at ${proj}/x.ts`, 'prose in history is not edited');
-    assert.equal(JSON.parse(lines[1]!).input.file_path, `${newProj}/src/a.ts`);
+    assert.equal(JSON.parse(lines[1]!).input.file_path, nat(`${newProj}/src/a.ts`));
     assert.equal(lines[2], 'not json');
 
     // ~/.claude.json merged: keeps new login, gets projects + settings.
@@ -124,7 +127,7 @@ test('export then import onto a machine with a different home and code folder', 
 
     // Codex trusted project + session cwd rewritten.
     const toml = await read(path.join(newHome, '.codex', 'config.toml'));
-    assert.ok(toml.includes(`[projects."${newProj}"]`), toml);
+    assert.ok(toml.includes(`[projects."${tomlStr(newProj)}"]`), toml);
     const sess = JSON.parse(await read(path.join(newHome, '.codex', 'sessions', '2026', '11', '01', 'rollout-1.jsonl')));
     assert.equal(sess.payload.cwd, newProj);
   } finally {
