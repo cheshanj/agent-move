@@ -6,6 +6,7 @@ export {
   importBundle,
   planImport,
   unpack,
+  readManifest,
   mergeClaudeJson,
   type ImportOptions,
   type ImportPlan,

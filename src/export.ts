@@ -142,9 +142,13 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         try {
           const parsed = JSON.parse(await fsp.readFile(staged, 'utf8')) as unknown;
           if (!opts.keepSecrets) {
-            const r = stripMcpSecretsJson(f.rel.endsWith('.mcp.json') ? { mcpServers: (parsed as Record<string, unknown>).mcpServers } : parsed);
+            // .mcp.json holds servers either under "mcpServers" or at the top level (plugins).
+            const isMcpFile = f.rel.endsWith('.mcp.json');
+            const p = parsed as Record<string, unknown>;
+            const wrapped = isMcpFile && !('mcpServers' in p) ? { mcpServers: p } : parsed;
+            const r = stripMcpSecretsJson(wrapped);
             if (r.stripped.length) {
-              const value = f.rel.endsWith('.mcp.json') ? { ...(parsed as object), ...(r.value as object) } : r.value;
+              const value = wrapped === parsed ? r.value : (r.value as Record<string, unknown>).mcpServers;
               await writeFile(staged, JSON.stringify(value, null, 2));
               stripped.push(...r.stripped.map((p) => `~/.claude/${f.rel} ${p}`));
             }
