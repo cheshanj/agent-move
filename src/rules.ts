@@ -1,0 +1,120 @@
+/**
+ * What gets copied, what is left out, and how ~/.claude.json is cleaned.
+ * Relative paths use '/' separators.
+ */
+
+/** Top-level entries in ~/.claude that are never copied. */
+export const CLAUDE_EXCLUDE_TOP = new Set([
+  '.credentials.json', // OAuth tokens on Linux/Windows (macOS uses the Keychain)
+  'statsig', // feature-flag cache
+  'shell-snapshots', // per-machine shell state
+  'ide', // IDE lock files for running editors
+  'session-env', // per-process env snapshots
+  'sessions', // running-process registry (pid files)
+  'debug', // debug logs
+  'telemetry', // queued telemetry
+  'cache', // regenerated caches
+]);
+
+/** Top-level entries in ~/.codex that are never copied. */
+export const CODEX_EXCLUDE_TOP = new Set([
+  'auth.json', // login tokens / API key
+  'log', // logs
+  'tmp',
+  '.tmp',
+]);
+
+/** File names that look like secrets anywhere in the tree. */
+const SECRET_FILE = /(^|\/)(\.env(\..*)?|[^/]*\.(key|pem|p12|pfx))$/i;
+
+/** Directory names that are never copied at any depth (build/dep caches). */
+const SKIP_DIR_ANYWHERE = new Set(['node_modules', '.git']);
+
+export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean): boolean {
+  const parts = rel.split('/');
+  if (excludeTop.has(parts[0]!)) return true;
+  const name = parts[parts.length - 1]!;
+  if (isDir && SKIP_DIR_ANYWHERE.has(name) && !rel.startsWith('plugins/')) return true;
+  if (!isDir && SECRET_FILE.test(rel)) return true;
+  if (!isDir && /\.lock$/.test(name)) return true;
+  return false;
+}
+
+/** Keys removed from ~/.claude.json: account identity, tokens and per-machine caches. */
+const CLAUDE_JSON_DROP = [
+  /^oauthAccount$/,
+  /^primaryApiKey$/,
+  /^customApiKeyResponses$/,
+  /^userID$/,
+  /^machineID$/,
+  /^cached/,
+  /^s1mAccessCache$/,
+];
+
+const SECRET_KEY = /token|api_?key|secret|passw(or)?d|credential|bearer/i;
+
+export interface SanitizeResult {
+  value: Record<string, unknown>;
+  removed: string[];
+}
+
+/** Strip login data and caches from a parsed ~/.claude.json. */
+export function sanitizeClaudeJson(input: Record<string, unknown>): SanitizeResult {
+  const removed: string[] = [];
+  const value: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(input)) {
+    if (CLAUDE_JSON_DROP.some((re) => re.test(k))) {
+      removed.push(k);
+      continue;
+    }
+    value[k] = v;
+  }
+  return { value, removed };
+}
+
+/** Keys kept from the destination's own ~/.claude.json when merging (its login stays put). */
+export function isMachineLocalClaudeKey(k: string): boolean {
+  return CLAUDE_JSON_DROP.some((re) => re.test(k));
+}
+
+/** Find values whose key looks like a secret, e.g. API keys in MCP server env blocks. */
+export function findSecretLikeKeys(value: unknown, prefix = ''): string[] {
+  const hits: string[] = [];
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [k, v] of Object.entries(value)) {
+      const p = prefix ? `${prefix}.${k}` : k;
+      if (typeof v === 'string' && v.length > 0 && SECRET_KEY.test(k)) hits.push(p);
+      else hits.push(...findSecretLikeKeys(v, p));
+    }
+  } else if (Array.isArray(value)) {
+    value.forEach((v, i) => hits.push(...findSecretLikeKeys(v, `${prefix}[${i}]`)));
+  }
+  return hits;
+}
+
+/** Same check for TOML text: `key = "value"` lines with secret-looking key names. */
+export function findSecretLikeTomlKeys(text: string): string[] {
+  const hits: string[] = [];
+  let section = '';
+  for (const line of text.split(/\r?\n/)) {
+    const sec = /^\s*\[+([^\]]+)\]+/.exec(line);
+    if (sec) {
+      section = sec[1]!.trim();
+      continue;
+    }
+    const kv = /^\s*([A-Za-z0-9_\-"]+)\s*=\s*["']/.exec(line);
+    if (kv && SECRET_KEY.test(kv[1]!)) hits.push(section ? `${section}.${kv[1]}` : kv[1]!);
+    // inline tables: env = { OPENAI_API_KEY = "..." }
+    for (const m of line.matchAll(/([A-Za-z0-9_\-]+)\s*=\s*"[^"]+"/g)) {
+      if (m.index !== kv?.index && SECRET_KEY.test(m[1]!) && m[1] !== kv?.[1]) {
+        hits.push(section ? `${section}.${m[1]}` : m[1]!);
+      }
+    }
+  }
+  return [...new Set(hits)];
+}
+
+/** Claude Code names project history folders by replacing every non-alphanumeric char with '-'. */
+export function encodeClaudeProjectDir(p: string): string {
+  return p.replace(/[^a-zA-Z0-9]/g, '-');
+}
