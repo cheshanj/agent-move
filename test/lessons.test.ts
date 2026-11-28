@@ -32,7 +32,8 @@ test('Codex secrets, sandboxes, locks and log databases stay out of the bundle',
     const x = path.join(root, '.codex');
     for (const f of ['auth.json', 'auth.json.bak', '.sandbox-secrets/k', '.sandbox/s', '.sandbox-bin/b', 'cache/c',
       'mcp-oauth-locks/l', 'thread-writer-locks/l', 'logs_2.sqlite', 'logs_2.sqlite-wal', 'sandbox-1.log',
-      '.codex-provisioning-x.guard', 'old.agentmove.tgz']) await write(path.join(x, f), 'x');
+      '.codex-provisioning-x.guard', 'old.agentmove.tgz', 'installation_id', 'cap_sid',
+      '..codex-global-state.json.tmp-123', '.codex-global-state.json.bak.tmp-9']) await write(path.join(x, f), 'x');
     await write(path.join(x, 'AGENTS.md'), 'keep');
     const bundle = path.join(root, 'b.tgz');
     await exportBundle(resolveLocations({ home: root }, {}), { out: bundle, claude: false, codex: true, history: true });
@@ -179,4 +180,15 @@ test('git worktree pointer files are rewritten', () =>
     await importBundle(bundle, resolveLocations({ home: newHome }, {}), { maps: [], dryRun: false, allowRunning: true, backup: false, claude: false, codex: true });
     const text = await fs.readFile(path.join(newHome, '.codex', 'worktrees', 'w1', 'repo', '.git'), 'utf8');
     assert.equal(text, `gitdir: ${path.join(newHome, 'code', 'repo', '.git', 'worktrees', 'w1')}\n`);
+  }));
+
+test('--no-history leaves out the Codex thread history database', () =>
+  withRoot(async (root) => {
+    await write(path.join(root, '.codex', 'thread_history_1.sqlite'), 'x');
+    await write(path.join(root, '.codex', 'state_5.sqlite'), 'x');
+    const bundle = path.join(root, 'b.tgz');
+    await exportBundle(resolveLocations({ home: root }, {}), { out: bundle, claude: false, codex: true, history: false });
+    const names = await bundleNames(bundle);
+    assert.ok(names.includes('codex/state_5.sqlite'));
+    assert.ok(!names.some((n) => n.includes('thread_history')));
   }));

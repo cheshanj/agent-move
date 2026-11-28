@@ -13,6 +13,7 @@ import { currentStyle } from './rewrite.js';
 import {
   CLAUDE_EXCLUDE_TOP,
   CODEX_EXCLUDE_TOP,
+  CODEX_HISTORY_DB,
   codexProjectsFromToml,
   encodeClaudeProjectDir,
   isSqliteFile,
@@ -51,7 +52,7 @@ const CLAUDE_HISTORY = (rel: string, isDir: boolean) =>
   rel === 'todos';
 
 const CODEX_HISTORY = (rel: string) =>
-  rel === 'sessions' || rel === 'archived_sessions' || rel === 'history.jsonl';
+  rel === 'sessions' || rel === 'archived_sessions' || rel === 'history.jsonl' || CODEX_HISTORY_DB.test(rel);
 
 export async function exportBundle(loc: Locations, opts: ExportOptions): Promise<ExportResult> {
   const log = opts.log ?? (() => {});

@@ -24,6 +24,8 @@ export const CODEX_EXCLUDE_TOP = new Set([
   '.sandbox',
   '.sandbox-bin',
   'cache',
+  'installation_id', // per-install id; the new machine makes its own
+  'cap_sid', // Windows sandbox capability SID for this machine
   'log', // logs
   'tmp',
   '.tmp',
@@ -46,6 +48,8 @@ export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean)
   if (isDir && SKIP_DIR_ANYWHERE.has(name) && !rel.startsWith('plugins/')) return true;
   if (!isDir && SECRET_FILE.test(rel)) return true;
   if (!isDir && /\.lock$/.test(name)) return true;
+  // Leftover temp files from interrupted atomic writes, e.g. .codex-global-state.json.tmp-1234
+  if (!isDir && /\.tmp(-[^/]*)?$/i.test(name)) return true;
   // Earlier agent-move bundles saved inside a config folder must not be packed again.
   if (!isDir && /\.agentmove\.tgz$/i.test(name)) return true;
   return false;
@@ -140,9 +144,12 @@ export function isClaudeHistoryFile(rel: string): boolean {
   );
 }
 
+/** Codex's conversation-history database (can be several GB). */
+export const CODEX_HISTORY_DB = /^thread_history_\d+\.sqlite(-(wal|shm|journal))?$/i;
+
 export function isCodexHistoryFile(rel: string): boolean {
   const top = rel.split('/')[0];
-  return top === 'sessions' || top === 'archived_sessions' || rel === 'history.jsonl';
+  return top === 'sessions' || top === 'archived_sessions' || rel === 'history.jsonl' || CODEX_HISTORY_DB.test(rel);
 }
 
 /** Trusted project paths from a Codex config.toml (`[projects."<path>"]`). */
