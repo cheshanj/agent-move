@@ -91,7 +91,13 @@ export class PathRewriter {
       count++;
       const m = this.mappings.find((x) => normalizeForCompare(from, x.style) === x.norm);
       if (!m || (m.style === 'posix' && from !== m.from)) return whole;
+      // URL-style Windows paths ("/C:/Users/x", "file:local:/C:/…") keep forward slashes.
+      if (m.style === 'win32' && lead === '/' && from.includes('/') && this.targetStyle === 'win32') {
+        return lead + m.to.replace(/\\/g, '/') + tail.replace(/\\/g, '/');
+      }
       const t = this.targetStyle === 'win32' ? tail.replace(/\//g, '\\') : tail.replace(/\\/g, '/');
+      // "/C:/x" moving to a POSIX machine becomes "/new/x", not "//new/x".
+      if (m.style === 'win32' && lead === '/' && this.targetStyle === 'posix') return m.to + t;
       return lead + m.to + t;
     });
     // One path at the very start and nothing else to rewrite: treat the whole string as
@@ -110,7 +116,7 @@ export class PathRewriter {
     );
     const flags = this.mappings.some((m) => m.style === 'win32') ? 'gi' : 'g';
     this._embedded = new RegExp(
-      `(^|[\\s"'=:(,;\\[{])(${alts.join('|')})((?:[\\\\/][^\\s"'),;:\\]}]*)?)(?=$|[\\s"'),;:\\]}])`,
+      `(^|[\\s"'\`=:(,;\\[{/])(${alts.join('|')})((?:[\\\\/][^\\s"'\`),;:\\]}]*)?)(?=$|[\\s"'\`),;:\\]}])`,
       flags,
     );
     return this._embedded;
@@ -122,7 +128,7 @@ export class PathRewriter {
     if (Array.isArray(value)) return value.map((v) => this.rewriteJson(v, embedded));
     if (value && typeof value === 'object') {
       const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value)) out[this.rewrite(k)] = this.rewriteJson(v, embedded);
+      for (const [k, v] of Object.entries(value)) out[embedded ? this.rewriteEmbedded(k) : this.rewrite(k)] = this.rewriteJson(v, embedded);
       return out;
     }
     return value;

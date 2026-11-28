@@ -17,7 +17,7 @@ const HELP = `agent-move ${VERSION}
 Move Claude Code and Codex CLI setup to a new computer. Login tokens are never included.
 
 Usage:
-  agent-move export [-o FILE] [--no-claude] [--no-codex] [--no-history]
+  agent-move export [-o FILE] [--no-claude] [--no-codex] [--no-history] [--keep-secrets]
   agent-move inspect FILE
   agent-move import FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
                          [--no-claude] [--no-codex]
@@ -33,6 +33,7 @@ Commands:
 Options:
   -o, --out FILE      Bundle path (default: ./agent-move-<host>-<date>.agentmove.tgz)
   --no-history        Leave out conversation/session history (keeps settings, memory, skills)
+  --keep-secrets      Keep API keys in MCP server settings (by default they are blanked)
   --no-claude         Skip Claude Code
   --no-codex          Skip Codex
   --map OLD=NEW       Rewrite paths under OLD to NEW (repeatable). The old home folder
@@ -64,6 +65,7 @@ async function main(argv: string[]): Promise<number> {
       'no-codex': { type: 'boolean', default: false },
       'no-history': { type: 'boolean', default: false },
       'no-backup': { type: 'boolean', default: false },
+      'keep-secrets': { type: 'boolean', default: false },
       map: { type: 'string', multiple: true, default: [] },
       'dry-run': { type: 'boolean', default: false },
       yes: { type: 'boolean', short: 'y', default: false },
@@ -110,6 +112,7 @@ async function main(argv: string[]): Promise<number> {
         claude: !values['no-claude'],
         codex: !values['no-codex'],
         history: !values['no-history'],
+        keepSecrets: values['keep-secrets'],
         log,
       });
       const m = res.manifest;
@@ -120,8 +123,16 @@ async function main(argv: string[]): Promise<number> {
       console.log(`  Left out:    login tokens, caches and per-machine state (${res.skipped.length} items)`);
       for (const w of m.warnings) console.log(`  Warning:     ${w}`);
       for (const e of m.errors ?? []) console.log(`  Not read:    ${e.path} (${e.message})`);
+      if (m.strippedSecrets?.length) {
+        console.log(`  Secrets:     ${m.strippedSecrets.length} MCP API key(s) were left out. Re-enter them on the new computer:`);
+        for (const p of m.strippedSecrets) console.log(`                 ${p}`);
+      }
       console.log('\nCopy this file to the new computer and run: npx agent-move import <file>');
-      console.log('It contains your chat history. Keep it private and delete it when done.');
+      console.log(
+        m.includesHistory
+          ? 'It contains your chat history. Keep it private and delete it when done.'
+          : 'It contains your settings, memory and project list. Keep it private and delete it when done.',
+      );
       return 0;
     }
     case 'inspect': {
@@ -164,7 +175,9 @@ async function main(argv: string[]): Promise<number> {
       }
       console.log(`\nDone. Wrote ${res.filesWritten} files.`);
       for (const w of res.warnings) console.log(`Warning: ${w}`);
-      if (res.backupDir) console.log(`Previous files were backed up to ${res.backupDir}`);
+      if (res.backupDir && res.backedUp.length) console.log(`Previous files were backed up to ${res.backupDir}`);
+      if (res.plan.manifest.strippedSecrets?.length)
+        console.log(`Re-enter ${res.plan.manifest.strippedSecrets.length} MCP API key(s) that were left out of the bundle (see the export summary).`);
       console.log('\nNext: sign in again on this computer.');
       if (res.plan.targets.claudeDir || res.plan.targets.claudeJson) console.log('  Claude Code: run `claude` and use /login');
       if (res.plan.targets.codexDir) console.log('  Codex:       run `codex login`');

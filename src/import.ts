@@ -64,6 +64,8 @@ export interface ImportResult {
   filesWritten: number;
   /** Things that didn't fully work, e.g. a database whose paths could not be rewritten. */
   warnings: string[];
+  /** Which targets had files that were backed up (empty when this computer had nothing yet). */
+  backedUp: string[];
 }
 
 /** Unpack a bundle into a temporary folder and verify its checksums. Caller removes the folder. */
@@ -88,7 +90,8 @@ export async function unpack(
     await pipeline(
       fs.createReadStream(bundle),
       counter,
-      tar.x({ cwd: dir, strict: true, onReadEntry: () => void entries++ }),
+      // Bundles can hold highly compressible files (empty DB pages), so lift tar's bomb guard.
+      tar.x({ cwd: dir, strict: true, maxDecompressionRatio: 1e9, onReadEntry: () => void entries++ }),
       ...(opts.signal ? [{ signal: opts.signal }] : []),
     );
     let manifest: Manifest;
@@ -190,10 +193,11 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
   const { dir, manifest } = await unpack(bundle, { onProgress: opts.onProgress, signal });
   const warnings: string[] = [];
   let backupDir: string | null = null;
+  const backedUp: string[] = [];
   let writing = false;
   try {
     const plan = await planImport(manifest, loc, opts);
-    if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings };
+    if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings, backedUp: [] };
 
     if (!opts.allowRunning) {
       const running = await findRunningAgents();
@@ -206,7 +210,9 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       progress({ phase: 'backup', done: 0, total: 1 });
       backupDir = await backupTargets(loc, plan);
       progress({ phase: 'backup', done: 1, total: 1 });
-      log(`Backed up existing files to ${backupDir}`);
+      const info = JSON.parse(await fsp.readFile(path.join(backupDir, BACKUP_INFO), 'utf8')) as BackupInfo;
+      backedUp.push(...info.targets.filter((t) => t.existed).map((t) => t.path));
+      if (backedUp.length) log(`Backed up existing files to ${backupDir}`);
     }
     signal?.throwIfAborted();
     writing = true;
@@ -226,6 +232,11 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
         progress({ phase: 'write', tool, done: i, total: files.length, path: f.rel, bytesDone, bytesTotal });
         bytesDone += sizes.get(`${bundleRoot}/${f.rel}`) ?? 0;
         if (invalid.has(`${bundleRoot}/${f.rel}`)) continue;
+        // A file that failed to read during export is in the archive (padded) but not in the manifest.
+        if (manifest.files && !sizes.has(`${bundleRoot}/${f.rel}`)) {
+          warnings.push(`Skipped ${bundleRoot}/${f.rel}: it could not be read completely on the old computer.`);
+          continue;
+        }
         const rel = mapRel(f.rel);
         if (rel === null) continue;
         const w = await writeTransformed(f.abs, path.join(destRoot, ...rel.split('/')), rw);
@@ -266,7 +277,7 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     // ---- Codex ----
     if (plan.targets.codexDir) await writeAll('codex', 'codex', loc.codexDir, (rel) => rel);
 
-    return { plan, backupDir, filesWritten, warnings };
+    return { plan, backupDir, filesWritten, warnings, backedUp };
   } catch (e) {
     // A failed or cancelled import must not leave a half-written profile behind.
     if (writing && backupDir) {
@@ -295,7 +306,18 @@ export function mergeClaudeJson(existing: Record<string, unknown>, incoming: Rec
   if (ep || ip) out.projects = { ...(ep ?? {}), ...(ip ?? {}) };
   const em = existing.mcpServers as Record<string, unknown> | undefined;
   const im = incoming.mcpServers as Record<string, unknown> | undefined;
-  if (em || im) out.mcpServers = { ...(em ?? {}), ...(im ?? {}) };
+  if (em || im) out.mcpServers = { ...(em ?? {}), ...(fillBlanks(im ?? {}, em ?? {}) as Record<string, unknown>) };
+  return out;
+}
+
+/** Secrets blanked at export ("") take this machine's existing value, if it has one. */
+function fillBlanks(incoming: unknown, existing: unknown): unknown {
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    return incoming === '' && typeof existing === 'string' && existing ? existing : incoming;
+  }
+  const ex = existing && typeof existing === 'object' ? (existing as Record<string, unknown>) : {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(incoming)) out[k] = fillBlanks(v, ex[k]);
   return out;
 }
 
@@ -320,7 +342,9 @@ async function writeTransformed(src: string, dest: string, rw: PathRewriter): Pr
     try {
       const v = JSON.parse(text) as unknown;
       const r = rw.rewriteJson(v, true);
-      const out = JSON.stringify(r) === JSON.stringify(v) ? text : JSON.stringify(r, null, 2) + '\n';
+      // Keep the original layout: compact files stay compact (pretty-printing doubled Codex's state file).
+      const indent = /^[\[{]\s*\n(\s+)/.exec(text)?.[1]?.length ?? 0;
+      const out = JSON.stringify(r) === JSON.stringify(v) ? text : JSON.stringify(r, null, indent) + (text.endsWith('\n') ? '\n' : '');
       return writeFile(dest, out);
     } catch {
       return copyFile(src, dest);

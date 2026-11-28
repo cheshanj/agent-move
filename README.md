@@ -35,6 +35,10 @@ Then sign in: run `claude` and use `/login`, and run `codex login`.
 
 Codex's SQLite databases are copied as a consistent snapshot (Node.js 22.5+), even while Codex runs, and paths stored inside them (`threads.cwd`, `rollout_path`, project roots) are rewritten on import. Earlier `*.agentmove.tgz` bundles inside a config folder are never packed again.
 
+API keys and other secret-looking values in MCP server settings (`env`, headers, bearer tokens in `~/.claude.json`, `settings.json`, `.mcp.json` and Codex `config.toml`) are blanked by default and listed, so you can re-enter them; if the new computer already has a value for the same server, it is kept. Use `--keep-secrets` to carry them over.
+
+Export streams files straight from your folders into the bundle; only small config files and database snapshots are staged in the temp folder, so it doesn't need a second full copy of your data.
+
 Use `--no-history` to leave out conversation history and keep only setup and memory.
 
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are respected, or pass `--claude-dir` / `--codex-dir`.

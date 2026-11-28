@@ -28,6 +28,8 @@ export interface Manifest {
   warnings: string[];
   /** Files or folders that could not be read. When non-empty the bundle is incomplete. */
   errors?: { path: string; message: string }[];
+  /** Secret values (MCP API keys etc.) that were blanked; re-enter them on the new computer. */
+  strippedSecrets?: string[];
   /** Every file in the bundle (bundle-relative, '/'-separated) with size and sha256. */
   files?: BundleFile[];
 }
