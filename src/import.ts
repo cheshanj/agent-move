@@ -288,6 +288,12 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     // ---- Codex ----
     if (plan.targets.codexDir) await writeAll('codex', 'codex', loc.codexDir, (rel) => rel);
 
+    // Nothing existed before, so the backup only served the rollback; don't leave an empty one behind.
+    if (backupDir && !backedUp.length) {
+      await fsp.rm(backupDir, { recursive: true, force: true });
+      await fsp.rmdir(path.dirname(backupDir)).catch(() => {});
+      backupDir = null;
+    }
     return { plan, backupDir, filesWritten, warnings, backedUp };
   } catch (e) {
     // A failed or cancelled import must not leave a half-written profile behind.
