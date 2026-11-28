@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "description": "Move your Claude Code and Codex CLI setup (settings, memory, skills, session history) to a new computer, without login tokens.",
   "type": "module",
+  "main": "dist/src/index.js",
+  "exports": {
+    ".": "./dist/src/index.js",
+    "./package.json": "./package.json"
+  },
   "bin": {
     "agent-move": "dist/src/cli.js"
   },
@@ -11,13 +16,19 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/rewrite.test.js dist/test/roundtrip.test.js",
+    "test": "npm run build && node --test dist/test/rewrite.test.js dist/test/roundtrip.test.js dist/test/library.test.js",
     "prepare": "npm run build"
   },
   "engines": {
     "node": ">=18.17"
   },
-  "keywords": ["claude-code", "codex", "migration", "cli", "backup"],
+  "keywords": [
+    "claude-code",
+    "codex",
+    "migration",
+    "cli",
+    "backup"
+  ],
   "dependencies": {
     "tar": "^7.4.3"
   },

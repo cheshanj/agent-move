@@ -70,6 +70,19 @@ agent-move inspect FILE
 agent-move import  FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup] [--no-claude] [--no-codex]
 ```
 
+## Use as a library
+
+The engine is importable, so a GUI or script can drive it without the CLI:
+
+```ts
+import { resolveLocations, exportBundle, planImport, unpack, importBundle } from 'agent-move';
+
+const loc = resolveLocations();
+await exportBundle(loc, { out: 'move.agentmove.tgz', claude: true, codex: true, history: true, log: console.log });
+const preview = await importBundle('move.agentmove.tgz', loc, { maps: [], dryRun: true, backup: true, claude: true, codex: true });
+console.log(preview.plan.projects);
+```
+
 ## Development
 
 ```sh
