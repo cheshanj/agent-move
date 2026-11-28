@@ -55,7 +55,7 @@ The import preview lists every project and flags paths that don't exist on the n
 ## Safety
 
 - Existing files are backed up to `~/.agent-move-backups/<timestamp>/` before import
-  (`--no-backup` to skip). Files on the new computer that are not in the bundle are left alone.
+  (`--no-backup` to skip), and `agent-move undo` puts them back. Undo moves the current files into the backup folder rather than deleting them. Files on the new computer that are not in the bundle are left alone.
 - The new computer's own login in `~/.claude.json` and `~/.codex/auth.json` is kept.
 - Export warns about secret-looking values it keeps, such as API keys in MCP server `env`
   blocks, so you can decide whether to rotate them.
@@ -68,6 +68,7 @@ The import preview lists every project and flags paths that don't exist on the n
 agent-move export  [-o FILE] [--no-claude] [--no-codex] [--no-history]
 agent-move inspect FILE
 agent-move import  FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup] [--no-claude] [--no-codex]
+agent-move undo    [BACKUP_DIR]   # put back what was there before the last import
 ```
 
 ## Use as a library
@@ -82,6 +83,8 @@ await exportBundle(loc, { out: 'move.agentmove.tgz', claude: true, codex: true, 
 const preview = await importBundle('move.agentmove.tgz', loc, { maps: [], dryRun: true, backup: true, claude: true, codex: true });
 console.log(preview.plan.projects);
 ```
+
+Also available: `detect(loc)` (what's on this computer, file counts and sizes, without packing), an `onProgress({ phase, tool, done, total, path })` option on export and import, and `listBackups` / `restoreBackup` for undo.
 
 ## Development
 

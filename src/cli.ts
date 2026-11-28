@@ -8,6 +8,7 @@ import { importBundle, planImport, unpack, type ImportPlan } from './import.js';
 import { resolveLocations, type LocationOverrides } from './locations.js';
 import { parseMapping, type Mapping } from './rewrite.js';
 import { VERSION } from './version.js';
+import { listBackups, restoreBackup } from './restore.js';
 import fsp from 'node:fs/promises';
 
 const HELP = `agent-move ${VERSION}
@@ -18,11 +19,14 @@ Usage:
   agent-move inspect FILE
   agent-move import FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
                          [--no-claude] [--no-codex]
+  agent-move undo [BACKUP_DIR]
 
 Commands:
   export    Pack ~/.claude, ~/.claude.json and ~/.codex into one .tgz file.
   inspect   Show what a bundle contains.
   import    Unpack a bundle on this computer, rewriting project paths.
+  undo      Put back the files from before an import (latest backup by default).
+            Current files are moved into the backup folder, not deleted.
 
 Options:
   -o, --out FILE      Bundle path (default: ./agent-move-<host>-<date>.agentmove.tgz)
@@ -143,6 +147,24 @@ async function main(argv: string[]): Promise<number> {
       console.log('\nNext: sign in again on this computer.');
       if (res.plan.targets.claudeDir || res.plan.targets.claudeJson) console.log('  Claude Code: run `claude` and use /login');
       if (res.plan.targets.codexDir) console.log('  Codex:       run `codex login`');
+      return 0;
+    }
+    case 'undo': {
+      const dir = file ? path.resolve(expandHome(file)) : (await listBackups(loc))[0]?.dir;
+      if (!dir) throw new Error('No backups found in ~/.agent-move-backups.');
+      if (!values.yes) {
+        if (!process.stdin.isTTY) throw new Error('Refusing to undo without confirmation. Re-run with --yes.');
+        const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+        const answer = (await rl.question(`Restore the backup in ${dir}? [y/N] `)).trim();
+        rl.close();
+        if (!/^y(es)?$/i.test(answer)) {
+          console.log('Cancelled.');
+          return 1;
+        }
+      }
+      const res = await restoreBackup(dir);
+      console.log(`Restored: ${res.restored.join(', ')}`);
+      console.log(`The files that were there are kept in ${res.setAsideDir}`);
       return 0;
     }
     default:

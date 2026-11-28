@@ -16,3 +16,7 @@ export { resolveLocations, type Locations, type LocationOverrides } from './loca
 export { PathRewriter, parseMapping, detectStyle, currentStyle, type Mapping, type PathStyle } from './rewrite.js';
 export type { Manifest, ClaudeProject } from './manifest.js';
 export { VERSION } from './version.js';
+export { detect, type Detection, type ToolSummary } from './detect.js';
+export { listBackups, restoreBackup, type BackupEntry, type RestoreResult } from './restore.js';
+export { BACKUP_INFO, type BackupInfo } from './import.js';
+export type { ProgressEvent, ProgressFn, ProgressPhase } from './progress.js';

@@ -9,6 +9,7 @@ import { currentStyle } from './rewrite.js';
 import {
   CLAUDE_EXCLUDE_TOP,
   CODEX_EXCLUDE_TOP,
+  codexProjectsFromToml,
   encodeClaudeProjectDir,
   findSecretLikeKeys,
   findSecretLikeTomlKeys,
@@ -16,6 +17,7 @@ import {
   shouldSkip,
 } from './rules.js';
 import { VERSION } from './version.js';
+import { throttle, type ProgressFn } from './progress.js';
 
 export interface ExportOptions {
   out: string;
@@ -23,6 +25,7 @@ export interface ExportOptions {
   codex: boolean;
   history: boolean;
   log?: (msg: string) => void;
+  onProgress?: ProgressFn;
 }
 
 export interface ExportResult {
@@ -44,6 +47,7 @@ const CODEX_HISTORY = (rel: string) =>
 
 export async function exportBundle(loc: Locations, opts: ExportOptions): Promise<ExportResult> {
   const log = opts.log ?? (() => {});
+  const progress = throttle(opts.onProgress);
   const stage = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-'));
   const skipped: string[] = [];
   const warnings: string[] = [];
@@ -80,7 +84,11 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
           )
         : { files: [], skipped: [], symlinks: [] };
       skipped.push(...w.skipped.map((s) => `claude: ${s}`), ...w.symlinks.map((s) => `claude: ${s} (symlink)`));
-      for (const f of w.files) await copyFile(f.abs, path.join(stage, 'claude', 'config', ...f.rel.split('/')));
+      for (const [i, f] of w.files.entries()) {
+        progress({ phase: 'collect', tool: 'claude', done: i, total: w.files.length, path: f.rel });
+        await copyFile(f.abs, path.join(stage, 'claude', 'config', ...f.rel.split('/')));
+      }
+      progress({ phase: 'collect', tool: 'claude', done: w.files.length, total: w.files.length });
 
       let claudeJson: Record<string, unknown> | null = null;
       if (hasClaudeJson) {
@@ -114,14 +122,16 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         (rel, isDir) => shouldSkip(rel, CODEX_EXCLUDE_TOP, isDir) || (!opts.history && CODEX_HISTORY(rel)),
       );
       skipped.push(...w.skipped.map((s) => `codex: ${s}`), ...w.symlinks.map((s) => `codex: ${s} (symlink)`));
-      for (const f of w.files) await copyFile(f.abs, path.join(stage, 'codex', ...f.rel.split('/')));
+      for (const [i, f] of w.files.entries()) {
+        progress({ phase: 'collect', tool: 'codex', done: i, total: w.files.length, path: f.rel });
+        await copyFile(f.abs, path.join(stage, 'codex', ...f.rel.split('/')));
+      }
+      progress({ phase: 'collect', tool: 'codex', done: w.files.length, total: w.files.length });
       let projects: string[] = [];
       const cfg = w.files.find((f) => f.rel === 'config.toml');
       if (cfg) {
         const text = await fsp.readFile(cfg.abs, 'utf8');
-        projects = [...text.matchAll(/^\s*\[projects\.(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\]/gm)].map(
-          (m) => (m[1] !== undefined ? m[1].replace(/\\\\/g, '\\') : m[2]!),
-        );
+        projects = codexProjectsFromToml(text);
         const secrets = findSecretLikeTomlKeys(text);
         if (secrets.length) warnings.push(`~/.codex/config.toml contains secret-looking values that were kept: ${secrets.join(', ')}`);
       }
@@ -137,7 +147,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     await writeFile(path.join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2));
     await fsp.mkdir(path.dirname(path.resolve(opts.out)), { recursive: true });
     const top = ['manifest.json', ...(manifest.claude ? ['claude'] : []), ...(manifest.codex ? ['codex'] : [])];
+    progress({ phase: 'pack', done: 0, total: 1 });
     await tar.c({ gzip: true, file: opts.out, cwd: stage, portable: true }, top);
+    progress({ phase: 'pack', done: 1, total: 1 });
     // The bundle holds private history: keep it readable by the owner only.
     await fsp.chmod(opts.out, 0o600).catch(() => {});
     return { out: path.resolve(opts.out), manifest, skipped };

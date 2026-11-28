@@ -7,6 +7,7 @@ import type { Locations } from './locations.js';
 import { FORMAT_VERSION, type Manifest } from './manifest.js';
 import { PathRewriter, currentStyle, type Mapping } from './rewrite.js';
 import { encodeClaudeProjectDir, isMachineLocalClaudeKey } from './rules.js';
+import { throttle, type ProgressFn } from './progress.js';
 
 export interface ImportOptions {
   maps: Mapping[];
@@ -15,6 +16,7 @@ export interface ImportOptions {
   claude: boolean;
   codex: boolean;
   log?: (msg: string) => void;
+  onProgress?: ProgressFn;
 }
 
 export interface ProjectPlan {
@@ -100,14 +102,21 @@ export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<
 
 export async function importBundle(bundle: string, loc: Locations, opts: ImportOptions): Promise<ImportResult> {
   const log = opts.log ?? (() => {});
+  const progress = throttle(opts.onProgress);
+  progress({ phase: 'unpack', done: 0, total: 1 });
   const { dir, manifest } = await unpack(bundle);
+  progress({ phase: 'unpack', done: 1, total: 1 });
   try {
     const plan = await planImport(manifest, loc, opts);
     if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0 };
 
     const rw = new PathRewriter(plan.mappings, currentStyle());
     let backupDir: string | null = null;
-    if (opts.backup) backupDir = await backupTargets(loc, plan);
+    if (opts.backup) {
+      progress({ phase: 'backup', done: 0, total: 1 });
+      backupDir = await backupTargets(loc, plan);
+      progress({ phase: 'backup', done: 1, total: 1 });
+    }
     if (backupDir) log(`Backed up existing files to ${backupDir}`);
 
     let filesWritten = 0;
@@ -121,7 +130,8 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       }
       const { files } = await walk(src, () => false);
       log(`Writing ${files.length} Claude Code files to ${loc.claudeDir}`);
-      for (const f of files) {
+      for (const [i, f] of files.entries()) {
+        progress({ phase: 'write', tool: 'claude', done: i, total: files.length, path: f.rel });
         // The state file is merged separately below so this machine's login is kept.
         if (path.resolve(loc.claudeDir, ...f.rel.split('/')) === path.resolve(loc.claudeJson)) continue;
         let rel = f.rel;
@@ -130,6 +140,7 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
         await writeTransformed(f.abs, path.join(loc.claudeDir, ...rel.split('/')), rw);
         filesWritten++;
       }
+      progress({ phase: 'write', tool: 'claude', done: files.length, total: files.length });
     }
     if (plan.targets.claudeJson) {
       const incoming = JSON.parse(await fsp.readFile(path.join(dir, 'claude', 'claude.json'), 'utf8')) as Record<string, unknown>;
@@ -151,10 +162,12 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       const src = path.join(dir, 'codex');
       const { files } = await walk(src, () => false);
       log(`Writing ${files.length} Codex files to ${loc.codexDir}`);
-      for (const f of files) {
+      for (const [i, f] of files.entries()) {
+        progress({ phase: 'write', tool: 'codex', done: i, total: files.length, path: f.rel });
         await writeTransformed(f.abs, path.join(loc.codexDir, ...f.rel.split('/')), rw);
         filesWritten++;
       }
+      progress({ phase: 'write', tool: 'codex', done: files.length, total: files.length });
     }
     return { plan, backupDir, filesWritten };
   } finally {
@@ -197,19 +210,29 @@ async function writeTransformed(src: string, dest: string, rw: PathRewriter): Pr
   return copyFile(src, dest);
 }
 
-async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string | null> {
+export const BACKUP_INFO = 'backup.json';
+
+export interface BackupInfo {
+  createdAt: string;
+  /** For each target: its path and whether it existed (and so was copied into the backup). */
+  targets: { name: 'claude' | 'claude.json' | 'codex'; path: string; existed: boolean }[];
+}
+
+async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string> {
   const root = path.join(loc.home, '.agent-move-backups', timestamp());
-  let any = false;
-  const items: [string | undefined, string][] = [
+  await fsp.mkdir(root, { recursive: true });
+  const info: BackupInfo = { createdAt: new Date().toISOString(), targets: [] };
+  const items: [string | undefined, BackupInfo['targets'][number]['name']][] = [
     [plan.targets.claudeDir, 'claude'],
     [plan.targets.claudeJson, 'claude.json'],
     [plan.targets.codexDir, 'codex'],
   ];
   for (const [target, name] of items) {
-    if (!target || !(await exists(target))) continue;
-    await fsp.mkdir(root, { recursive: true });
-    await fsp.cp(target, path.join(root, name), { recursive: true, verbatimSymlinks: true });
-    any = true;
+    if (!target) continue;
+    const existed = await exists(target);
+    if (existed) await fsp.cp(target, path.join(root, name), { recursive: true, verbatimSymlinks: true });
+    info.targets.push({ name, path: target, existed });
   }
-  return any ? root : null;
+  await writeFile(path.join(root, BACKUP_INFO), JSON.stringify(info, null, 2));
+  return root;
 }

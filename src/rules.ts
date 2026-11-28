@@ -118,3 +118,25 @@ export function findSecretLikeTomlKeys(text: string): string[] {
 export function encodeClaudeProjectDir(p: string): string {
   return p.replace(/[^a-zA-Z0-9]/g, '-');
 }
+
+/** Files that count as conversation history (left out by --no-history). */
+export function isClaudeHistoryFile(rel: string): boolean {
+  return (
+    (rel.startsWith('projects/') && (rel.endsWith('.jsonl') || /^projects\/[^/]+\/[0-9a-f-]{36}\//.test(rel))) ||
+    rel === 'history.jsonl' ||
+    rel.startsWith('file-history/') ||
+    rel.startsWith('todos/')
+  );
+}
+
+export function isCodexHistoryFile(rel: string): boolean {
+  const top = rel.split('/')[0];
+  return top === 'sessions' || top === 'archived_sessions' || rel === 'history.jsonl';
+}
+
+/** Trusted project paths from a Codex config.toml (`[projects."<path>"]`). */
+export function codexProjectsFromToml(text: string): string[] {
+  return [...text.matchAll(/^\s*\[projects\.(?:"((?:[^"\\]|\\.)*)"|'([^']*)')\]/gm)].map((m) =>
+    m[1] !== undefined ? m[1].replace(/\\\\/g, '\\') : m[2]!,
+  );
+}
