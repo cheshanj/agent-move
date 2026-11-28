@@ -73,7 +73,10 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       log(`Collecting Claude Code from ${loc.claudeDir}`);
       const w = hasClaudeDir
         ? await walk(loc.claudeDir, (rel, isDir) =>
-            shouldSkip(rel, CLAUDE_EXCLUDE_TOP, isDir) || (!opts.history && CLAUDE_HISTORY(rel, isDir)),
+            shouldSkip(rel, CLAUDE_EXCLUDE_TOP, isDir) ||
+            (!opts.history && CLAUDE_HISTORY(rel, isDir)) ||
+            // With CLAUDE_CONFIG_DIR the state file lives inside the dir; it only travels sanitized.
+            (!isDir && path.resolve(loc.claudeDir, ...rel.split('/')) === path.resolve(loc.claudeJson)),
           )
         : { files: [], skipped: [], symlinks: [] };
       skipped.push(...w.skipped.map((s) => `claude: ${s}`), ...w.symlinks.map((s) => `claude: ${s} (symlink)`));

@@ -172,3 +172,31 @@ test('dry run writes nothing', async () => {
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('with CLAUDE_CONFIG_DIR the state file is never copied raw and the destination login is kept', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-test-'));
+  try {
+    const oldCfg = path.join(root, 'old', 'cfg');
+    await write(path.join(oldCfg, 'CLAUDE.md'), 'rules');
+    await write(path.join(oldCfg, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'old@example.com' }, numStartups: 2 }));
+    const bundle = path.join(root, 'b.tgz');
+    const oldLoc = resolveLocations({ home: path.join(root, 'old') }, { CLAUDE_CONFIG_DIR: oldCfg });
+    await exportBundle(oldLoc, { out: bundle, claude: true, codex: false, history: true });
+
+    const tar = await import('tar');
+    const names: string[] = [];
+    await tar.t({ file: bundle, onReadEntry: (e) => names.push(e.path) });
+    assert.ok(!names.some((n) => n.endsWith('config/.claude.json')), names.join('\n'));
+    assert.ok(names.some((n) => n.endsWith('claude/claude.json')));
+
+    const newCfg = path.join(root, 'new', 'cfg');
+    await write(path.join(newCfg, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'new@example.com' } }));
+    const newLoc = resolveLocations({ home: path.join(root, 'new') }, { CLAUDE_CONFIG_DIR: newCfg });
+    await importBundle(bundle, newLoc, { maps: [], dryRun: false, backup: false, claude: true, codex: false });
+    const cj = JSON.parse(await read(path.join(newCfg, '.claude.json')));
+    assert.equal(cj.oauthAccount.emailAddress, 'new@example.com');
+    assert.equal(cj.numStartups, 2);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

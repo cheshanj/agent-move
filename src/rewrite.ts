@@ -76,15 +76,22 @@ export class PathRewriter {
    * conversation history (where only whole-path values are rewritten).
    */
   rewriteEmbedded(s: string): string {
+    if (this.mappings.length === 0) return s;
     const direct = this.rewrite(s);
-    if (direct !== s || this.mappings.length === 0) return direct;
+    if (direct !== s && !/\s/.test(s)) return direct;
     const re = this.embeddedRegex();
-    return s.replace(re, (whole, lead: string, from: string, tail: string) => {
+    let count = 0;
+    const out = s.replace(re, (whole, lead: string, from: string, tail: string) => {
+      count++;
       const m = this.mappings.find((x) => normalizeForCompare(from, x.style) === x.norm);
       if (!m || (m.style === 'posix' && from !== m.from)) return whole;
       const t = this.targetStyle === 'win32' ? tail.replace(/\//g, '\\') : tail.replace(/\\/g, '/');
       return lead + m.to + t;
     });
+    // One path at the very start and nothing else to rewrite: treat the whole string as
+    // that path, so spaces in it ("/Users/a/My Files/x") keep separator conversion going.
+    if (direct !== s && count <= 1) return direct;
+    return out;
   }
 
   private _embedded?: RegExp;
@@ -145,8 +152,13 @@ function unescapeBasic(s: string): string {
   );
 }
 
+const TOML_ESCAPES: Record<string, string> = { '\b': '\\b', '\t': '\\t', '\n': '\\n', '\f': '\\f', '\r': '\\r' };
+
 function escapeBasic(s: string): string {
-  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return s
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/[\u0000-\u001f\u007f]/g, (c) => TOML_ESCAPES[c] ?? `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
 /** Parse "OLD=NEW". The split is on the last '=' that is followed by a path. */

@@ -122,6 +122,8 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       const { files } = await walk(src, () => false);
       log(`Writing ${files.length} Claude Code files to ${loc.claudeDir}`);
       for (const f of files) {
+        // The state file is merged separately below so this machine's login is kept.
+        if (path.resolve(loc.claudeDir, ...f.rel.split('/')) === path.resolve(loc.claudeJson)) continue;
         let rel = f.rel;
         const m = /^projects\/([^/]+)(\/.*)$/.exec(rel);
         if (m && dirMap.has(m[1]!)) rel = `projects/${dirMap.get(m[1]!)}${m[2]}`;

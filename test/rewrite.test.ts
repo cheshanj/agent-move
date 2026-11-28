@@ -90,3 +90,15 @@ test('finds secret-looking TOML keys', () => {
   const hits = findSecretLikeTomlKeys('[mcp_servers.x]\nenv = { GITHUB_TOKEN = "abc", MODE = "x" }\napi_key = "k"\n');
   assert.deepEqual(hits.sort(), ['mcp_servers.x.GITHUB_TOKEN', 'mcp_servers.x.api_key']);
 });
+
+test('embedded mode rewrites every path when the command itself starts with one', () => {
+  const rw = new PathRewriter([{ from: '/old', to: '/new' }], 'posix');
+  assert.equal(rw.rewriteEmbedded('/old/hooks/run --config /old/config.json'), '/new/hooks/run --config /new/config.json');
+  const win = new PathRewriter([{ from: '/Users/a', to: 'C:\\Users\\a' }], 'win32');
+  assert.equal(win.rewriteEmbedded('/Users/a/My Files/x'), 'C:\\Users\\a\\My Files\\x');
+});
+
+test('TOML rewrite keeps control-character escapes valid', () => {
+  const rw = new PathRewriter([{ from: '/old', to: '/new' }], 'posix');
+  assert.equal(rw.rewriteToml('args = "/old/x\\nline2\\t"'), 'args = "/new/x\\nline2\\t"');
+});
