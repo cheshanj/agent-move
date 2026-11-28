@@ -1,0 +1,529 @@
+<title>agent-move App Design</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Layout: a spec column on top, then the real app window, clickable, at the size it will run. */
+:root {
+  --paper: #f5f6f4;      /* page ground, faint green-grey */
+  --surface: #ffffff;    /* app window */
+  --sunk: #eef0ed;       /* wells, table heads, drop zone */
+  --ink: #1c211f;        /* text */
+  --ink-2: #5b6461;      /* secondary text */
+  --line: #d9ddd9;       /* 1px borders */
+  --accent: #22675a;     /* spruce: primary buttons, focus, selected step */
+  --accent-ink: #ffffff;
+  --accent-soft: #e3efeb;
+  --ok: #2d7a3e;
+  --warn: #9a6200;
+  --warn-soft: #fbf1df;
+  --bad: #b3261e;
+  --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Consolas, monospace;
+  --r: 6px;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --paper: #121513; --surface: #1a1e1c; --sunk: #222725; --ink: #e6e9e7; --ink-2: #9aa39f; --line: #323835;
+  --accent: #5fb3a1; --accent-ink: #0e1a17; --accent-soft: #1f3530; --ok: #6cc07e; --warn: #e0a84a; --warn-soft: #33291a; --bad: #ef7b72; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --paper: #121513; --surface: #1a1e1c; --sunk: #222725; --ink: #e6e9e7; --ink-2: #9aa39f; --line: #323835;
+  --accent: #5fb3a1; --accent-ink: #0e1a17; --accent-soft: #1f3530; --ok: #6cc07e; --warn: #e0a84a; --warn-soft: #33291a; --bad: #ef7b72; color-scheme: dark }
+
+* { box-sizing: border-box }
+body { background: var(--paper); color: var(--ink); font: 15px/1.55 var(--sans); padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px)) }
+.wrap { max-width: 960px; margin: 0 auto; display: grid; gap: 40px }
+h1, h2, h3 { margin: 0; font-weight: 600; text-wrap: balance; letter-spacing: -0.005em }
+h1 { font-size: 28px; line-height: 1.2 }
+h2 { font-size: 19px }
+h3 { font-size: 15px }
+p { margin: 0 }
+code, .mono { font-family: var(--mono); font-size: 0.92em }
+.muted { color: var(--ink-2) }
+.label { font-size: 12px; font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; color: var(--ink-2) }
+
+/* ---------- spec ---------- */
+.spec { display: grid; gap: 28px }
+.lede { max-width: 64ch; display: grid; gap: 10px }
+.specgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 28px 32px }
+.specgrid > div { display: grid; gap: 8px; align-content: start; min-width: 0 }
+.specgrid ul { margin: 0; padding-left: 18px; display: grid; gap: 4px }
+.swatches { display: flex; flex-wrap: wrap; gap: 8px }
+.sw { display: grid; gap: 4px; font-size: 12px; color: var(--ink-2) }
+.sw i { display: block; width: 44px; height: 32px; border-radius: 4px; border: 1px solid var(--line) }
+.typesample { display: grid; gap: 2px }
+.typesample .big { font-size: 22px; font-weight: 600 }
+
+/* ---------- app window ---------- */
+.stage { display: grid; gap: 12px }
+.stagebar { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 8px 16px }
+.jump { display: flex; flex-wrap: wrap; gap: 6px }
+.jump button { font: 500 12px var(--sans); color: var(--ink-2); background: none; border: 1px solid var(--line); border-radius: 99px; padding: 3px 10px; cursor: pointer }
+.jump button[aria-current="true"] { color: var(--ink); border-color: var(--ink-2) }
+.win { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; box-shadow: 0 1px 2px rgb(0 0 0 / 0.04), 0 8px 24px -12px rgb(0 0 0 / 0.12) }
+.addr { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--sunk); font: 12px var(--mono); color: var(--ink-2) }
+.addr .dots { display: flex; gap: 6px } .addr .dots i { width: 10px; height: 10px; border-radius: 50%; background: var(--line) }
+.app { display: grid; grid-template-columns: 220px 1fr; min-height: 540px }
+.rail { border-right: 1px solid var(--line); padding: 20px 16px; display: grid; align-content: start; gap: 20px }
+.brand { font-weight: 600; font-size: 15px; display: flex; align-items: center; gap: 8px }
+.brand svg { flex: none }
+.steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 2px; counter-reset: s }
+.steps li { counter-increment: s; display: flex; gap: 10px; align-items: center; padding: 6px 8px; border-radius: var(--r); color: var(--ink-2); font-size: 14px }
+.steps li::before { content: counter(s); font: 500 12px var(--mono); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 50%; border: 1px solid var(--line); flex: none }
+.steps li.done { color: var(--ink) } .steps li.done::before { content: "✓"; border-color: var(--accent); color: var(--accent); font-family: var(--sans) }
+.steps li.now { color: var(--ink); background: var(--accent-soft); font-weight: 500 } .steps li.now::before { background: var(--accent); border-color: var(--accent); color: var(--accent-ink) }
+.railfoot { font-size: 12px; color: var(--ink-2); display: grid; gap: 2px; margin-top: auto; min-width: 0; overflow-wrap: anywhere }
+.main { padding: 28px 32px; display: grid; align-content: start; gap: 22px; min-width: 0 }
+.main header { display: grid; gap: 4px }
+.main header p { color: var(--ink-2); max-width: 60ch }
+
+.choices { display: grid; grid-template-columns: 1fr 1fr; gap: 14px }
+.choice { text-align: left; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 18px; display: grid; gap: 8px; cursor: pointer }
+.choice:hover { border-color: var(--accent) }
+.choice .k { font-size: 12px; color: var(--ink-2) }
+.choice strong { font-size: 17px; font-weight: 600 }
+.detect { display: grid; gap: 0; border: 1px solid var(--line); border-radius: 8px }
+.detect > div { display: grid; grid-template-columns: 120px 1fr auto; gap: 12px; padding: 12px 14px; align-items: baseline; border-top: 1px solid var(--line) }
+.detect > div:first-child { border-top: 0 }
+.pill { font-size: 12px; font-weight: 500; padding: 1px 8px; border-radius: 99px; white-space: nowrap }
+.pill.ok { color: var(--ok); background: color-mix(in srgb, var(--ok) 12%, transparent) }
+.pill.warn { color: var(--warn); background: var(--warn-soft) }
+.pill.off { color: var(--ink-2); background: var(--sunk) }
+
+.pick { display: grid; border: 1px solid var(--line); border-radius: 8px }
+.pick label { display: grid; grid-template-columns: 20px 1fr auto; gap: 12px; padding: 14px; border-top: 1px solid var(--line); cursor: pointer; align-items: start }
+.pick label:first-child { border-top: 0 }
+.pick input { margin: 3px 0 0; accent-color: var(--accent); width: 16px; height: 16px }
+.pick .t { display: grid; gap: 2px } .pick .t span { color: var(--ink-2); font-size: 13px }
+.num { font-variant-numeric: tabular-nums; color: var(--ink-2); font-size: 13px; white-space: nowrap }
+.note { display: grid; grid-template-columns: auto 1fr; gap: 10px; padding: 12px 14px; border-radius: 8px; background: var(--sunk); font-size: 14px }
+.note.warn { background: var(--warn-soft) }
+.note b { font-weight: 600 }
+.glyph { font: 600 13px var(--mono); width: 20px; height: 20px; display: grid; place-items: center; border-radius: 4px; background: var(--surface); border: 1px solid var(--line) }
+.note.warn .glyph { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent) }
+
+.actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center }
+.actions .sp { flex: 1 }
+.btn { font: 500 14px var(--sans); padding: 9px 16px; border-radius: var(--r); border: 1px solid var(--line); background: var(--surface); color: var(--ink); cursor: pointer }
+.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-ink) }
+.btn.link { border-color: transparent; background: none; color: var(--ink-2); padding-inline: 4px }
+.btn:focus-visible, .choice:focus-visible, .jump button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px }
+.btn[disabled] { opacity: 0.5; cursor: default }
+
+.field { display: grid; gap: 6px }
+.path { display: flex; gap: 8px; align-items: center; border: 1px solid var(--line); border-radius: var(--r); padding: 8px 10px; font: 13px var(--mono); background: var(--sunk); min-width: 0 }
+.path span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1 }
+
+.drop { border: 1.5px dashed var(--line); border-radius: 8px; background: var(--sunk); padding: 40px 20px; display: grid; place-items: center; gap: 10px; text-align: center; cursor: pointer }
+.drop:hover, .drop.over { border-color: var(--accent); background: var(--accent-soft) }
+.drop strong { font-size: 16px }
+
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 6px 20px; font-size: 14px }
+.facts dt { color: var(--ink-2) } .facts dd { margin: 0; min-width: 0 }
+
+.tablewrap { border: 1px solid var(--line); border-radius: 8px; overflow-x: auto }
+table { border-collapse: collapse; width: 100%; font-size: 13px; min-width: 620px }
+th { text-align: left; font-weight: 500; color: var(--ink-2); background: var(--sunk); padding: 8px 12px; font-size: 12px }
+td { padding: 8px 12px; border-top: 1px solid var(--line); vertical-align: middle }
+td.p { font-family: var(--mono); font-size: 12.5px; white-space: nowrap }
+td.arrow { color: var(--ink-2); width: 1px; padding-inline: 0 }
+td input { font: 12.5px var(--mono); width: 100%; min-width: 200px; border: 1px solid var(--line); border-radius: 4px; padding: 5px 8px; background: var(--surface); color: var(--ink) }
+td input.miss { border-color: color-mix(in srgb, var(--warn) 60%, transparent) }
+.tools { display: flex; gap: 4px } .tag { font-size: 11px; padding: 0 6px; border-radius: 3px; border: 1px solid var(--line); color: var(--ink-2) }
+
+.progress { display: grid; gap: 8px }
+.bar { height: 6px; border-radius: 3px; background: var(--sunk); overflow: hidden }
+.bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width 0.2s linear }
+
+.cmd { display: flex; align-items: center; gap: 8px; font: 13px var(--mono); background: var(--sunk); border-radius: var(--r); padding: 8px 10px }
+.cmd span { flex: 1; overflow-x: auto; white-space: nowrap }
+.signin { display: grid; gap: 10px }
+.signin > div { display: grid; grid-template-columns: 120px 1fr; gap: 12px; align-items: center }
+
+.avoid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 6px 24px; margin: 0; padding-left: 18px }
+
+@media (max-width: 760px) {
+  .app { grid-template-columns: 1fr } .rail { border-right: 0; border-bottom: 1px solid var(--line); grid-template-columns: 1fr; padding: 14px 16px; gap: 10px }
+  .steps { grid-auto-flow: column; overflow-x: auto } .steps li { white-space: nowrap } .railfoot { display: none }
+  .main { padding: 20px 16px } .choices { grid-template-columns: 1fr }
+  .detect > div { grid-template-columns: 1fr auto } .detect > div .muted { grid-column: 1 / -1; order: 3 }
+}
+/* ---------- icons, theme switch, diagrams ---------- */
+.ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; vertical-align: -3px }
+.ic.lg { width: 22px; height: 22px; stroke-width: 1.4 }
+.iconrow { display: flex; flex-wrap: wrap; gap: 10px 14px; color: var(--ink) }
+.iconrow span { display: grid; justify-items: center; gap: 4px; font-size: 11px; color: var(--ink-2); width: 52px }
+.iconrow .ic { width: 20px; height: 20px; color: var(--ink) }
+.theme { display: inline-flex; border: 1px solid var(--line); border-radius: var(--r); padding: 2px; gap: 2px; background: var(--surface) }
+.theme button { font: 500 12px var(--sans); color: var(--ink-2); background: none; border: 0; border-radius: 4px; padding: 4px 8px; cursor: pointer; display: inline-flex; gap: 5px; align-items: center }
+.theme button[aria-pressed="true"] { background: var(--sunk); color: var(--ink) }
+.theme button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px }
+.choice .ico { width: 36px; height: 36px; border-radius: 8px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent) }
+.detect .nm { display: flex; gap: 8px; align-items: center; font-weight: 600 }
+
+.flow { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr; align-items: center; gap: 8px; padding: 18px; border: 1px solid var(--line); border-radius: 8px; background: var(--paper) }
+.flow .node { display: grid; justify-items: center; gap: 6px; text-align: center; font-size: 13px }
+.flow .node .ic { width: 30px; height: 30px; stroke-width: 1.3; color: var(--ink) }
+.flow .node.here .ic { color: var(--accent) }
+.flow .node b { font-weight: 600; font-size: 13px }
+.flow .node span { color: var(--ink-2); font-size: 12px }
+.flow .link { display: grid; justify-items: center; gap: 4px; color: var(--ink-2); font-size: 11px; min-width: 70px }
+.flow .link i { display: block; width: 100%; height: 0; border-top: 1.5px dashed var(--line); position: relative }
+.flow .link i::after { content: ""; position: absolute; right: -1px; top: -5px; border: 4px solid transparent; border-left: 6px solid var(--ink-2) }
+
+.travel { display: grid; grid-template-columns: 1fr 1fr; gap: 0; border: 1px solid var(--line); border-radius: 8px }
+.travel > div { padding: 14px; display: grid; gap: 8px; align-content: start }
+.travel > div + div { border-left: 1px solid var(--line); background: var(--paper); border-radius: 0 8px 8px 0 }
+.travel ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; font-size: 14px }
+.travel li { display: flex; gap: 8px; align-items: center }
+.travel li .ic { color: var(--ink-2) }
+.travel .stay li { color: var(--ink-2) }
+
+.sizebar { display: grid; gap: 8px }
+.sizebar .track { display: flex; height: 10px; border-radius: 3px; overflow: hidden; background: var(--sunk); gap: 2px }
+.sizebar .track i { display: block; height: 100%; transition: flex-basis 0.2s }
+.seg-cfg { background: var(--accent) } .seg-hist { background: color-mix(in srgb, var(--accent) 45%, var(--surface)) } .seg-codex { background: var(--ink-2) }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 16px; font-size: 12px; color: var(--ink-2) }
+.legend span { display: inline-flex; gap: 6px; align-items: center; font-variant-numeric: tabular-nums }
+.legend i { width: 10px; height: 10px; border-radius: 2px; display: inline-block }
+
+.meter { display: grid; gap: 6px }
+.meter .track { display: flex; gap: 3px }
+.meter .track i { flex: 1; height: 8px; border-radius: 2px; background: var(--ok) }
+.meter .track i.miss { background: var(--warn) }
+.meter .cap { display: flex; justify-content: space-between; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums }
+
+.btn { display: inline-flex; gap: 7px; align-items: center }
+.note > .ic { margin-top: 2px }
+.note.warn > .ic { color: var(--warn) } .note.ok > .ic { color: var(--ok) } .note > .ic { color: var(--ink-2) }
+.tag { display: inline-flex; gap: 4px; align-items: center }
+.pill { display: inline-flex; gap: 4px; align-items: center }
+.pill .ic { width: 12px; height: 12px; stroke-width: 2 }
+.signin .who { display: flex; gap: 8px; align-items: center; font-weight: 600 }
+@media (max-width: 760px) {
+  .flow { grid-template-columns: 1fr; } .flow .link { transform: rotate(90deg); min-width: 40px; margin: 6px auto }
+  .travel { grid-template-columns: 1fr } .travel > div + div { border-left: 0; border-top: 1px solid var(--line); border-radius: 0 0 8px 8px }
+}
+
+@media (prefers-reduced-motion: reduce) { .bar i, .sizebar .track i { transition: none } }
+</style>
+
+<div class="wrap">
+
+<section class="spec">
+  <div class="lede">
+    <span class="label">Design proposal · draft 2</span>
+    <h1>agent-move, as an app you click through</h1>
+    <p>You run <code>npx agent-move</code> and a small window opens in your browser. It asks one question, which way you are moving, and then walks you through three short steps. Every choice the command line has is still there, but it is a checkbox or a button instead of a flag.</p>
+    <p class="muted">The window below is clickable. Start with either button, or jump to any screen with the chips above it. The numbers are example data.</p>
+  </div>
+
+  <div class="specgrid">
+    <div>
+      <h3>Look</h3>
+      <p>A quiet utility, closer to a system settings pane than a marketing page. White window on a pale grey-green ground, 1px borders, one 6px corner radius, one shadow on the window itself and nowhere else. A single spruce green marks what you can act on next. Amber only ever means "check this".</p>
+      <div class="swatches" aria-label="Palette">
+        <span class="sw"><i style="background:var(--paper)"></i>Ground</span>
+        <span class="sw"><i style="background:var(--surface)"></i>Window</span>
+        <span class="sw"><i style="background:var(--ink)"></i>Ink</span>
+        <span class="sw"><i style="background:var(--accent)"></i>Action</span>
+        <span class="sw"><i style="background:var(--warn)"></i>Check</span>
+      </div>
+    </div>
+    <div>
+      <h3>Type</h3>
+      <div class="typesample"><span class="big">IBM Plex Sans</span><span class="muted">Labels, text and buttons. 15px body, 600 weight for headings only.</span></div>
+      <div class="typesample"><span class="mono" style="font-size:15px">~/code/shop → D:\code\shop</span><span class="muted">IBM Plex Mono, only for paths, file names and commands, so they stand apart from prose.</span></div>
+      <p class="muted">Both fonts ship inside the package, so the app works offline on a fresh computer.</p>
+    </div>
+    <div>
+      <h3>Layout</h3>
+      <ul>
+        <li>Left rail: the steps for the direction you picked, so you always know how far along you are.</li>
+        <li>Main pane: one question per screen, with the main button bottom-left where the eye ends.</li>
+        <li>Facts in label/value rows, paths in one aligned table, warnings inline next to what they're about.</li>
+        <li>Under 760px wide the rail folds into a row of steps on top.</li>
+      </ul>
+    </div>
+    <div>
+      <h3>Light and dark</h3>
+      <p>Follows your computer's setting by default. The switch at the bottom of the side rail (or above the window here) forces light or dark, and the app remembers it. Both palettes use the same roles, so green and amber mean the same thing in each.</p>
+    </div>
+    <div>
+      <h3>Icons and diagrams</h3>
+      <p>One set of line icons drawn for this app: 24px grid, 1.5px stroke, round ends, colored by the text around them. No emoji, no icon font, no brand logos. Diagrams show real things: the three-step move, how big the file will be and what's in it, and how many project folders were found.</p>
+      <div class="iconrow" id="iconrow" aria-label="Icon set"></div>
+    </div>
+    <div>
+      <h3>Left out on purpose</h3>
+      <ul class="avoid" style="padding-left:18px">
+        <li>Gradients, glows and glass blur</li>
+        <li>Emoji, sparkles and mascot illustrations</li>
+        <li>Big hero banners and taglines</li>
+        <li>Cards inside cards</li>
+        <li>Spinners with no numbers</li>
+        <li>"Magic", "seamless", "effortless"</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="stage">
+  <div class="stagebar">
+    <h2>Prototype</h2>
+    <div class="theme-slot"></div>
+    <nav class="jump" id="jump" aria-label="Jump to screen"></nav>
+  </div>
+
+  <div class="win">
+    <div class="addr"><span class="dots"><i></i><i></i><i></i></span><span>localhost:4317</span></div>
+    <div class="app">
+      <aside class="rail">
+        <div class="brand">
+          <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><rect x="1.5" y="4.5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 9h6m-2.5-2.5L16.5 9 14 11.5" fill="none" stroke="var(--accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          agent-move
+        </div>
+        <ol class="steps" id="steps"></ol>
+        <div class="theme-slot"></div>
+        <div class="railfoot"><span>v0.2.0</span><span>Login tokens never leave this computer.</span></div>
+      </aside>
+      <main class="main" id="main" aria-live="polite"></main>
+    </div>
+  </div>
+</section>
+
+</div>
+
+<script>
+const ICONS_SRC = {
+  export: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>' + '<path d="M12 13V8m-2.5 2.5L12 8l2.5 2.5"/>',
+  import: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>' + '<path d="M12 8v5m-2.5-2.5L12 13l2.5-2.5"/>',
+  laptop: '<rect x="4" y="5" width="16" height="11" rx="1.5"/><path d="M2 19h20"/>',
+  bundle: '<path d="M3.5 7.5 12 3l8.5 4.5v9L12 21l-8.5-4.5z"/><path d="M3.5 7.5 12 12l8.5-4.5M12 12v9"/>',
+  settings: '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
+  chat: '<path d="M4 5h16v11H9l-5 4z"/>',
+  memory: '<path d="M5 4h11a3 3 0 0 1 3 3v13H8a3 3 0 0 1-3-3z"/><path d="M5 17a3 3 0 0 1 3-3h11"/>',
+  skills: '<path d="M14.5 5.5a4 4 0 0 0-5 5L4 16l4 4 5.5-5.5a4 4 0 0 0 5-5l-2.5 2.5-3-3z"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-3 3 2 2m-4 0 1.5 1.5"/>',
+  cache: '<path d="m12 4 8 4-8 4-8-4z"/><path d="m4 12 8 4 8-4M4 16l8 4 8-4"/>',
+  folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+  check: '<path d="m5 12.5 4.5 4.5L19 7.5"/>',
+  alert: '<path d="M12 4 21 19H3z"/><path d="M12 10v4M12 16.5v.5"/>',
+  undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
+  copy: '<rect x="8" y="8" width="12" height="12" rx="1.5"/><path d="M16 8V5.5A1.5 1.5 0 0 0 14.5 4h-9A1.5 1.5 0 0 0 4 5.5v9A1.5 1.5 0 0 0 5.5 16H8"/>',
+  terminal: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M12 15h5"/>',
+  sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+  moon: '<path d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
+  system: '<rect x="3" y="4" width="18" height="12" rx="1.5"/><path d="M8 20h8M12 16v4"/>',
+  shield: '<path d="M12 3 5 6v6c0 4.5 3 7.5 7 9 4-1.5 7-4.5 7-9V6z"/>',
+  arrow: '<path d="M5 12h14m-5-5 5 5-5 5"/>',
+  trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+  upload: '<path d="M12 15V4m-4 4 4-4 4 4"/><path d="M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>',
+  open: '<path d="M14 4h6v6M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>',
+};
+const ic = (name, cls = '') => `<svg class="ic ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS_SRC[name] ?? ''}</svg>`;
+
+const S = {
+  screen: 'home',
+  claude: true, codex: true, history: true,
+  rows: [
+    { tools: ['Claude', 'Codex'], from: '/Users/cheshan/code/shop', to: 'C:\\Users\\cheshan\\code\\shop', found: true },
+    { tools: ['Claude'], from: '/Users/cheshan/code/api', to: 'C:\\Users\\cheshan\\code\\api', found: true },
+    { tools: ['Claude'], from: '/Users/cheshan/code/agent-move', to: 'C:\\Users\\cheshan\\code\\agent-move', found: true },
+    { tools: ['Codex'], from: '/Users/cheshan/work/site', to: 'C:\\Users\\cheshan\\work\\site', found: false },
+  ],
+};
+const BUNDLE = 'agent-move-studio-2026-11-28.agentmove.tgz';
+const FLOWS = {
+  export: ['Choose what to move', 'Save the file', 'Copy it over'],
+  import: ['Open the file', 'Check project folders', 'Sign in again'],
+};
+const SCREENS = {
+  home: { flow: null, step: -1, name: 'Start' },
+  exportPick: { flow: 'export', step: 0, name: 'Export: choose' },
+  exportSaving: { flow: 'export', step: 1, name: 'Export: saving' },
+  exportDone: { flow: 'export', step: 2, name: 'Export: done' },
+  importOpen: { flow: 'import', step: 0, name: 'Import: open file' },
+  importReview: { flow: 'import', step: 1, name: 'Import: check folders' },
+  importDone: { flow: 'import', step: 2, name: 'Import: done' },
+};
+const $ = (s) => document.querySelector(s);
+const esc = (t) => String(t).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
+const go = (screen) => { S.screen = screen; render(); };
+
+/* ---- theme: System / Light / Dark ---- */
+let theme = 'system';
+try { theme = localStorage.getItem('am-theme') || 'system'; } catch {}
+function applyTheme() {
+  if (theme === 'system') document.documentElement.removeAttribute('data-theme');
+  else document.documentElement.setAttribute('data-theme', theme);
+  document.querySelectorAll('[data-theme-set]').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.themeSet === theme)));
+}
+function themeSwitch() {
+  return `<div class="theme" role="group" aria-label="Appearance">${[['system', 'System'], ['light', 'Light'], ['dark', 'Dark']]
+    .map(([k, l]) => `<button type="button" data-theme-set="${k}" aria-pressed="${k === theme}" title="${l}">${ic(k === 'system' ? 'system' : k === 'light' ? 'sun' : 'moon')}<span>${l}</span></button>`).join('')}</div>`;
+}
+
+function rail() {
+  const sc = SCREENS[S.screen];
+  const flow = sc.flow ? FLOWS[sc.flow] : ['Pick a direction'];
+  $('#steps').innerHTML = flow.map((t, i) => {
+    const cls = !sc.flow ? 'now' : i < sc.step ? 'done' : i === sc.step ? 'now' : '';
+    return `<li class="${cls}">${esc(t)}</li>`;
+  }).join('');
+  $('#jump').innerHTML = Object.entries(SCREENS).map(([k, v]) =>
+    `<button type="button" data-go="${k}" aria-current="${k === S.screen}">${esc(v.name)}</button>`).join('');
+}
+
+const flowDiagram = (here) => `
+  <div class="flow" role="img" aria-label="Pack on the old computer, copy the file over, open it on the new computer">
+    <div class="node ${here === 'old' ? 'here' : ''}">${ic('export')}<b>Old computer</b><span>Pack into one file</span></div>
+    <div class="link"><span>1</span><i></i></div>
+    <div class="node ${here === 'file' ? 'here' : ''}">${ic('bundle')}<b>.agentmove.tgz</b><span>USB, AirDrop or private cloud</span></div>
+    <div class="link"><span>2</span><i></i></div>
+    <div class="node ${here === 'new' ? 'here' : ''}">${ic('import')}<b>New computer</b><span>Open, check folders, sign in</span></div>
+  </div>`;
+
+const views = {
+  home: () => `
+    <header><h2>Which way are you moving?</h2><p>Run agent-move on both computers. Start on the old one.</p></header>
+    <div class="choices">
+      <button class="choice" data-go="exportPick"><span class="ico">${ic('export', 'lg')}</span><span class="k">On your old computer</span><strong>Move from this computer</strong><span class="muted">Pack your settings, memory, skills and chat history into one file.</span></button>
+      <button class="choice" data-go="importOpen"><span class="ico">${ic('import', 'lg')}</span><span class="k">On your new computer</span><strong>Move to this computer</strong><span class="muted">Open that file here and put everything in the right place.</span></button>
+    </div>
+    ${flowDiagram(null)}
+    <div style="display:grid;gap:8px">
+      <span class="label">Found on this computer</span>
+      <div class="detect">
+        <div><span class="nm">${ic('terminal')}Claude Code</span><span class="muted mono">~/.claude, ~/.claude.json</span><span class="pill ok">${ic('check')}412 files</span></div>
+        <div><span class="nm">${ic('terminal')}Codex</span><span class="muted mono">~/.codex</span><span class="pill ok">${ic('check')}88 files</span></div>
+      </div>
+    </div>`,
+
+  exportPick: () => {
+    const cfg = (S.claude ? 0.6 : 0) + (S.codex ? 0.1 : 0);
+    const histC = S.claude && S.history ? 30.8 : 0, histX = S.codex && S.history ? 6.7 : 0;
+    const mb = (cfg + histC + histX).toFixed(1);
+    const n = (S.claude ? (S.history ? 412 : 61) : 0) + (S.codex ? (S.history ? 88 : 9) : 0);
+    const total = 38.2;
+    return `
+    <header><h2>Choose what to move</h2><p>Everything is selected. Untick what you want to leave behind.</p></header>
+    <div class="pick">
+      <label><input type="checkbox" id="c-claude" ${S.claude ? 'checked' : ''}><span class="t"><b>Claude Code</b><span>Settings, CLAUDE.md, skills, agents, hooks, MCP servers, project memory</span></span><span class="num">412 files · 3 projects</span></label>
+      <label><input type="checkbox" id="c-codex" ${S.codex ? 'checked' : ''}><span class="t"><b>Codex</b><span>config.toml, AGENTS.md, prompts, trusted projects</span></span><span class="num">88 files · 2 projects</span></label>
+      <label><input type="checkbox" id="c-history" ${S.history ? 'checked' : ''}><span class="t"><b>Chat history</b><span>Past conversations and sessions for both tools, so you can resume them</span></span><span class="num">37.5 MB</span></label>
+    </div>
+    <div class="sizebar" role="img" aria-label="File size ${mb} megabytes">
+      <div class="label">File size · ${mb} MB of ${total} MB</div>
+      <div class="track">
+        <i class="seg-cfg" style="flex-basis:${Math.max(cfg ? 2 : 0, (cfg / total) * 100)}%"></i>
+        <i class="seg-hist" style="flex-basis:${(histC / total) * 100}%"></i>
+        <i class="seg-codex" style="flex-basis:${(histX / total) * 100}%"></i>
+      </div>
+      <div class="legend"><span><i class="seg-cfg"></i>Settings, skills, memory ${cfg.toFixed(1)} MB</span><span><i class="seg-hist"></i>Claude Code history ${histC.toFixed(1)} MB</span><span><i class="seg-codex"></i>Codex history ${histX.toFixed(1)} MB</span></div>
+    </div>
+    <div class="travel">
+      <div><span class="label">Travels in the file</span><ul>
+        <li>${ic('settings')}Settings and MCP servers</li><li>${ic('skills')}Skills, agents and hooks</li><li>${ic('memory')}CLAUDE.md, AGENTS.md, memory</li><li>${ic('chat')}Chat history${S.history ? '' : ' <span class="muted">(off)</span>'}</li></ul></div>
+      <div class="stay"><span class="label">Stays on this computer</span><ul>
+        <li>${ic('key')}Login tokens</li><li>${ic('cache')}Caches and logs</li><li>${ic('laptop')}Per-machine state</li></ul><details><summary class="num" style="cursor:pointer">See all 14 items left out</summary><ul class="mono" style="font-size:12px;margin-top:6px"><li>~/.claude/.credentials.json</li><li>~/.codex/auth.json</li><li>~/.claude/statsig/</li><li>~/.codex/log/</li><li class="muted">and 10 more</li></ul></details></div>
+    </div>
+    <div class="note warn">${ic('alert')}<span><b>1 saved key will travel with your settings.</b> <span class="mono">GITHUB_TOKEN</span> in the <span class="mono">gh</span> MCP server. Keep the file private.</span></div>
+    <div class="field"><span class="label">Save to</span><div class="path">${ic('folder')}<span>~/Downloads/${BUNDLE}</span><button class="btn link" type="button">Change</button></div>
+      <span class="num">This exact file will be created. An existing file is never replaced; a number is added instead. 212 GB free on this drive.</span></div>
+    <div class="actions"><button class="btn primary" data-go="exportSaving" ${n ? '' : 'disabled'}>${ic('bundle')}Save ${n} files · ${mb} MB</button><button class="btn link" data-go="home">Back</button></div>`;
+  },
+
+  exportSaving: () => `
+    <header><h2>Saving the file</h2><p>This takes a few seconds. You can leave the window open.</p></header>
+    <div class="progress"><div class="bar"><i id="bar"></i></div><span class="num" id="prog">Collecting Claude Code · 0 of 500 files · 0 of 38.2 MB</span></div>
+    <div class="path">${ic('folder')}<span>~/Downloads/${BUNDLE}</span></div>
+    <div class="actions"><button class="btn" data-go="exportPick">Cancel</button><span class="num">Cancelling removes the half-written file. Nothing else is touched.</span></div>`,
+
+  exportDone: () => `
+    <header><h2>Saved. Now copy the file to your new computer.</h2><p>Use a USB drive, AirDrop, or a private cloud folder. It holds your chat history, so don't email it or post it anywhere.</p></header>
+    ${flowDiagram('file')}
+    <dl class="facts"><dt>File</dt><dd class="mono">~/Downloads/${BUNDLE}</dd><dt>Size</dt><dd>38.2 MB · 500 files</dd><dt>Contains</dt><dd>Claude Code, Codex, chat history</dd></dl>
+    <div class="actions"><button class="btn primary" type="button">${ic('open')}Show in Finder</button><button class="btn" type="button">${ic('copy')}Copy file path</button></div>
+    <div style="display:grid;gap:8px"><span class="label">On the new computer, run</span><div class="cmd"><span>npx agent-move</span><button class="btn link" type="button">${ic('copy')}Copy</button></div><p class="muted" style="font-size:13px">and pick "Move to this computer". You can close this window.</p></div>`,
+
+  importOpen: () => `
+    <header><h2>Open the file from your old computer</h2><p>It ends in <span class="mono">.agentmove.tgz</span>. We'll check it before anything is written.</p></header>
+    <button class="drop" id="drop" type="button" data-go="importReview">${ic('upload', 'lg')}<strong>Drop the file here</strong><span class="muted">or click to browse</span></button>
+    <div style="display:grid;gap:8px"><span class="label">Recently downloaded</span>
+      <button class="path" data-go="importReview" style="cursor:pointer;text-align:left;color:inherit">${ic('bundle')}<span>~/Downloads/${BUNDLE}</span><span class="num">38.2 MB · today</span></button></div>
+    <div class="actions"><button class="btn link" data-go="home">Back</button></div>`,
+
+  importReview: () => {
+    const miss = S.rows.filter((r) => !r.found).length;
+    return `
+    <header><h2>Check where your projects live here</h2><p>Paths from your old computer are rewritten so history and settings point at the right folders.</p></header>
+    <dl class="facts"><dt>From</dt><dd>macOS · <span class="mono">/Users/cheshan</span> · 28 Nov 2026, 2:02 pm</dd><dt>Contains</dt><dd>Claude Code (412 files), Codex (88 files), chat history</dd><dt>Writes to</dt><dd class="mono">~/.claude, ~/.claude.json, ~/.codex</dd></dl>
+    <div class="meter" role="img" aria-label="${S.rows.length - miss} of ${S.rows.length} project folders found">
+      <div class="track">${S.rows.map((r) => `<i class="${r.found ? '' : 'miss'}"></i>`).join('')}</div>
+      <div class="cap"><span>${S.rows.length - miss} of ${S.rows.length} project folders found on this computer</span><span>${miss ? `${miss} to check` : 'All set'}</span></div>
+    </div>
+    <div class="tablewrap"><table>
+      <thead><tr><th>Used by</th><th>Old folder</th><th></th><th>Folder on this computer</th><th></th></tr></thead>
+      <tbody>${S.rows.map((r, i) => `<tr>
+        <td><span class="tags">${r.tools.map((t) => `<span class="tag">${t}</span>`).join('')}</span></td>
+        <td class="p">${esc(r.from.replace('/Users/cheshan', '~'))}</td><td class="arrow">${ic('arrow')}</td>
+        <td><input id="to-${i}" class="${r.found ? '' : 'miss'}" value="${esc(r.to)}" aria-label="New folder for ${esc(r.from)}"></td>
+        <td>${r.found ? `<span class="pill ok">${ic('check')}Found</span>` : `<button class="btn small" data-fix="${i}">${ic('folder')}Choose folder</button>`}</td></tr>`).join('')}
+      </tbody></table></div>
+    ${miss ? `<div class="note warn">${ic('alert')}<span><b>${miss} folder isn't on this computer yet.</b> Pick where it lives, or import anyway and clone it to that path later.</span></div>` : ''}
+    <div class="note">${ic('shield')}<span>Needs about 75 MB free here, 31 GB available. Your current files are backed up to <span class="mono">~/.agent-move-backups/2026-11-28-1402</span> first, so you can undo this.</span></div>
+    <div class="actions"><button class="btn primary" data-go="importDone">${ic('import')}Import 500 files</button><button class="btn link" data-go="importOpen">Back</button></div>`;
+  },
+
+  importDone: () => `
+    <header><h2>Everything is in place. Sign in to finish.</h2><p>Login tokens were left on the old computer on purpose. Sign in once in each tool.</p></header>
+    ${flowDiagram('new')}
+    <div class="signin">
+      <div><span class="who">${ic('key')}Claude Code</span><div class="cmd"><span>claude <span class="muted" style="font-family:var(--sans)">then type</span> /login</span><button class="btn link" type="button">${ic('copy')}Copy</button></div></div>
+      <div><span class="who">${ic('key')}Codex</span><div class="cmd"><span>codex login</span><button class="btn link" type="button">${ic('copy')}Copy</button></div></div>
+    </div>
+    <dl class="facts"><dt>Written</dt><dd>500 files, 4 project folders rewritten</dd><dt>Backup</dt><dd class="mono">~/.agent-move-backups/2026-11-28-1402</dd></dl>
+    <div class="note ok">${ic('check')}<span>You can now delete <span class="mono">${BUNDLE}</span> from both computers.</span></div>
+    <div class="actions"><button class="btn primary" type="button">${ic('trash')}Delete the file</button><button class="btn link" type="button">${ic('undo')}Undo import</button></div>`,
+};
+
+let timer;
+function render() {
+  clearInterval(timer);
+  rail();
+  $('#main').innerHTML = views[S.screen]();
+  if (S.screen === 'exportSaving') {
+    let k = 0;
+    timer = setInterval(() => {
+      k = Math.min(500, k + 25);
+      const bar = $('#bar'), p = $('#prog');
+      if (bar) bar.style.width = (k / 5) + '%';
+      if (p) p.textContent = `${k < 412 ? 'Collecting Claude Code' : k < 500 ? 'Collecting Codex' : 'Packing'} · ${k} of 500 files · ${(k / 500 * 38.2).toFixed(1)} of 38.2 MB`;
+      if (k >= 500) { clearInterval(timer); setTimeout(() => go('exportDone'), 350); }
+    }, 60);
+  }
+}
+
+document.addEventListener('click', (e) => {
+  const t = e.target.closest('[data-theme-set]');
+  if (t) { theme = t.dataset.themeSet; try { localStorage.setItem('am-theme', theme); } catch {} applyTheme(); return; }
+  const g = e.target.closest('[data-go]');
+  if (g) { e.preventDefault(); go(g.dataset.go); return; }
+  const f = e.target.closest('[data-fix]');
+  if (f) { const r = S.rows[+f.dataset.fix]; r.to = 'D:\\work\\site'; r.found = true; render(); }
+});
+document.addEventListener('change', (e) => {
+  const id = e.target.id;
+  if (id === 'c-claude') S.claude = e.target.checked;
+  if (id === 'c-codex') S.codex = e.target.checked;
+  if (id === 'c-history') S.history = e.target.checked;
+  if (id.startsWith('c-')) render();
+});
+document.addEventListener('dragover', (e) => { const d = e.target.closest('#drop'); if (d) { e.preventDefault(); d.classList.add('over'); } });
+document.addEventListener('drop', (e) => { if (e.target.closest('#drop')) { e.preventDefault(); go('importReview'); } });
+document.querySelectorAll('.theme-slot').forEach((s) => (s.innerHTML = themeSwitch()));
+document.getElementById('iconrow').innerHTML = Object.keys(ICONS_SRC).filter((k) => !['laptop', 'arrow', 'open'].includes(k)).map((k) => `<span>${ic(k)}${k}</span>`).join('');
+applyTheme();
+render();
+</script>
