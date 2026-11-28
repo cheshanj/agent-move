@@ -73,7 +73,7 @@ test('export then import onto a machine with a different home and code folder', 
     const res = await exportBundle(oldLoc, { out: bundle, claude: true, codex: true, history: true });
     assert.equal(res.manifest.claude?.projects[0]?.path, proj);
     assert.deepEqual(res.manifest.codex?.projects, [proj]);
-    assert.ok(res.manifest.warnings.some((w) => w.includes('GITHUB_TOKEN')));
+    assert.deepEqual(res.manifest.strippedSecrets, ['~/.claude.json mcpServers.gh.env.GITHUB_TOKEN']);
 
     // New machine already logged in.
     await write(path.join(newHome, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'new@example.com' }, userID: 'new' }));

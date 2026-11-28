@@ -13,6 +13,7 @@ import { currentStyle } from './rewrite.js';
 import {
   CLAUDE_EXCLUDE_TOP,
   CODEX_EXCLUDE_TOP,
+  CODEX_HISTORY_DB,
   codexProjectsFromToml,
   encodeClaudeProjectDir,
   isSqliteFile,
@@ -20,6 +21,8 @@ import {
   findSecretLikeKeys,
   findSecretLikeTomlKeys,
   sanitizeClaudeJson,
+  stripMcpSecretsJson,
+  stripMcpSecretsToml,
   shouldSkip,
 } from './rules.js';
 import { VERSION } from './version.js';
@@ -32,6 +35,8 @@ export interface ExportOptions {
   history: boolean;
   log?: (msg: string) => void;
   onProgress?: ProgressFn;
+  /** Keep API keys and other secret-looking values in MCP server settings (default: blank them). */
+  keepSecrets?: boolean;
   /** Abort to stop; the partial bundle and temp files are removed. */
   signal?: AbortSignal;
 }
@@ -51,7 +56,7 @@ const CLAUDE_HISTORY = (rel: string, isDir: boolean) =>
   rel === 'todos';
 
 const CODEX_HISTORY = (rel: string) =>
-  rel === 'sessions' || rel === 'archived_sessions' || rel === 'history.jsonl';
+  rel === 'sessions' || rel === 'archived_sessions' || rel === 'history.jsonl' || CODEX_HISTORY_DB.test(rel);
 
 export async function exportBundle(loc: Locations, opts: ExportOptions): Promise<ExportResult> {
   const log = opts.log ?? (() => {});
@@ -63,7 +68,12 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
   const skipped: string[] = [];
   const warnings: string[] = [];
   const errors: { path: string; message: string }[] = [];
+  const stripped: string[] = [];
+  /** Bundle path -> source file, for files packed directly from the source. */
+  const direct = new Map<string, string>();
   let wroteOut = false;
+  let written: Promise<void> | undefined;
+  let pack: tar.Pack | undefined;
   const running = await findRunningAgents();
   try {
     const manifest: Manifest = {
@@ -83,6 +93,7 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       codex: null,
       warnings,
       errors,
+      strippedSecrets: stripped,
     };
     for (const tool of new Set(running.map((r) => r.tool))) {
       warnings.push(
@@ -115,17 +126,33 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         const { value, removed } = sanitizeClaudeJson(parsed);
         claudeJson = value;
         skipped.push(...removed.map((k) => `claude: .claude.json key "${k}"`));
-        const secrets = findSecretLikeKeys(value);
-        if (secrets.length)
-          warnings.push(`~/.claude.json contains secret-looking values that were kept: ${secrets.join(', ')}`);
-        await writeFile(path.join(stage, 'claude', 'claude.json'), JSON.stringify(value, null, 2));
+        let out: unknown = value;
+        if (!opts.keepSecrets) {
+          const r = stripMcpSecretsJson(value);
+          out = r.value;
+          stripped.push(...r.stripped.map((p) => `~/.claude.json ${p}`));
+        } else {
+          const secrets = findSecretLikeKeys(value);
+          if (secrets.length) warnings.push(`~/.claude.json contains secret-looking values that were kept: ${secrets.join(', ')}`);
+        }
+        await writeFile(path.join(stage, 'claude', 'claude.json'), JSON.stringify(out, null, 2));
       }
-      for (const f of w.files.filter((f) => /^settings(\.local)?\.json$/.test(f.rel))) {
+      for (const f of w.files.filter((f) => /^settings(\.local)?\.json$|(^|\/)\.mcp\.json$/.test(f.rel))) {
+        const staged = path.join(stage, 'claude', 'config', ...f.rel.split('/'));
         try {
-          const secrets = findSecretLikeKeys(JSON.parse(await fsp.readFile(f.abs, 'utf8')));
+          const parsed = JSON.parse(await fsp.readFile(staged, 'utf8')) as unknown;
+          if (!opts.keepSecrets) {
+            const r = stripMcpSecretsJson(f.rel.endsWith('.mcp.json') ? { mcpServers: (parsed as Record<string, unknown>).mcpServers } : parsed);
+            if (r.stripped.length) {
+              const value = f.rel.endsWith('.mcp.json') ? { ...(parsed as object), ...(r.value as object) } : r.value;
+              await writeFile(staged, JSON.stringify(value, null, 2));
+              stripped.push(...r.stripped.map((p) => `~/.claude/${f.rel} ${p}`));
+            }
+          }
+          const secrets = findSecretLikeKeys(opts.keepSecrets ? parsed : JSON.parse(await fsp.readFile(staged, 'utf8')));
           if (secrets.length) warnings.push(`~/.claude/${f.rel} contains secret-looking values that were kept: ${secrets.join(', ')}`);
         } catch {
-          /* not JSON */
+          /* not JSON, or not copied */
         }
       }
 
@@ -150,9 +177,17 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       let projects: string[] = [];
       const cfg = w.files.find((f) => f.rel === 'config.toml');
       if (cfg) {
-        const text = await fsp.readFile(cfg.abs, 'utf8');
+        let text = await fsp.readFile(cfg.abs, 'utf8');
         projects = codexProjectsFromToml(text);
-        const secrets = findSecretLikeTomlKeys(text);
+        if (!opts.keepSecrets) {
+          const r = stripMcpSecretsToml(text);
+          if (r.stripped.length) {
+            text = r.text;
+            await writeFile(path.join(stage, 'codex', 'config.toml'), text);
+            stripped.push(...r.stripped.map((p) => `~/.codex/config.toml ${p}`));
+          }
+        }
+        const secrets = findSecretLikeTomlKeys(text).filter((k) => !stripped.some((s) => s.endsWith(k)));
         if (secrets.length) warnings.push(`~/.codex/config.toml contains secret-looking values that were kept: ${secrets.join(', ')}`);
       }
       manifest.codex = { included: true, fileCount: w.files.length, projects };
@@ -164,49 +199,56 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       );
     }
 
-    // Checksums for every staged file, verified on import.
+    // Pack: staged files (transformed configs, DB snapshots) plus files streamed from the source.
+    // Checksums are computed from the exact bytes written, and the manifest goes last.
     const staged = await walk(stage, () => false);
-    const files: BundleFile[] = [];
-    for (const f of staged.files) {
-      signal?.throwIfAborted();
-      const st = await fsp.stat(f.abs);
-      files.push({ path: f.rel, size: st.size, sha256: await sha256File(f.abs) });
+    const sources = new Map<string, string>(direct);
+    for (const f of staged.files) sources.set(f.rel, f.abs);
+    const list: { rel: string; abs: string; size: number; mtime: Date; mode: number }[] = [];
+    for (const [rel, abs] of [...sources.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      try {
+        const st = await fsp.stat(abs);
+        list.push({ rel, abs, size: st.size, mtime: st.mtime, mode: st.mode & 0o777 });
+      } catch (e) {
+        errors.push({ path: rel, message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
+      }
     }
-    manifest.files = files;
-    if (errors.length) warnings.push(`${errors.length} file(s) or folder(s) could not be read; the bundle is incomplete.`);
-
-    await writeFile(path.join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2));
+    const files: BundleFile[] = [];
+    const bytesTotal = list.reduce((a, f) => a + f.size, 0);
+    let bytesDone = 0;
     await fsp.mkdir(path.dirname(outAbs), { recursive: true });
-    const top = ['manifest.json', ...(manifest.claude ? ['claude'] : []), ...(manifest.codex ? ['codex'] : [])];
-    const bytesTotal = files.reduce((a, f) => a + f.size, 0);
-    const sizes = new Map(files.map((f) => [f.path, f.size]));
-    let packed = 0;
-    let done = 0;
-    progress({ phase: 'pack', done: 0, total: files.length, bytesDone: 0, bytesTotal });
+    pack = new tar.Pack({ gzip: true, portable: true });
     wroteOut = true;
-    const packer = tar.c(
-      {
-        gzip: true,
-        cwd: stage,
-        portable: true,
-        onWriteEntry: (entry) => {
-          const size = sizes.get(entry.path.replace(/^\.\//, ''));
-          if (size === undefined) return;
-          packed += size;
-          done++;
-          progress({ phase: 'pack', done, total: files.length, path: entry.path, bytesDone: packed, bytesTotal });
-        },
-      },
-      top,
-    );
-    // pipeline() closes the output file on abort, so it can be removed (Windows keeps open files locked).
-    await pipeline(packer as unknown as NodeJS.ReadableStream, fs.createWriteStream(outAbs), ...(signal ? [{ signal }] : []));
-    progress({ phase: 'pack', done: files.length, total: files.length, bytesDone: bytesTotal, bytesTotal });
+    written = pipeline(pack as unknown as NodeJS.ReadableStream, fs.createWriteStream(outAbs), ...(signal ? [{ signal }] : []));
+    written.catch(() => {}); // awaited below; avoid an unhandled rejection while packing
+    progress({ phase: 'pack', done: 0, total: list.length, bytesDone, bytesTotal });
+    for (const [i, f] of list.entries()) {
+      signal?.throwIfAborted();
+      progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone, bytesTotal });
+      const r = await addEntry(pack, f.rel, f.abs, f.size, f.mtime, f.mode, signal);
+      if (r.error) errors.push({ path: f.rel, message: r.error });
+      else files.push({ path: f.rel, size: f.size, sha256: r.sha256! });
+      bytesDone += f.size;
+    }
+    if (errors.length) warnings.push(`${errors.length} file(s) or folder(s) could not be read; the bundle is incomplete.`);
+    manifest.files = files;
+    const manifestBuf = Buffer.from(JSON.stringify(manifest, null, 2));
+    const mEntry = new tar.ReadEntry(new tar.Header({ path: 'manifest.json', mode: 0o644, size: manifestBuf.length, mtime: new Date(), type: 'File' }));
+    pack.add(mEntry);
+    mEntry.end(manifestBuf);
+    pack.end();
+    await written;
+    progress({ phase: 'pack', done: list.length, total: list.length, bytesDone: bytesTotal, bytesTotal });
     // The bundle holds private history: keep it readable by the owner only.
     await fsp.chmod(outAbs, 0o600).catch(() => {});
     return { out: outAbs, manifest, skipped };
   } catch (e) {
-    if (wroteOut) await fsp.rm(outAbs, { force: true, maxRetries: 10, retryDelay: 50 });
+    if (wroteOut) {
+      // Let the output stream settle (open/close) first, or the file can reappear after removal.
+      pack?.destroy();
+      await written?.catch(() => {});
+      await fsp.rm(outAbs, { force: true, maxRetries: 10, retryDelay: 50 });
+    }
     throw e;
   } finally {
     await fsp.rm(stage, { recursive: true, force: true });
@@ -251,8 +293,12 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
             if (appRunning)
               warnings.push(`${label}/${f.rel} was copied while ${tool === 'codex' ? 'Codex' : 'Claude Code'} was running and may be inconsistent. Close it and export again to be safe.`);
           }
-        } else {
+        } else if (/\.(json|toml)$/i.test(f.rel)) {
+          // Small config files are copied so secrets can be blanked in the copy.
           await copyFile(f.abs, dest);
+        } else {
+          // Everything else is streamed straight from the source into the bundle (no temp copy).
+          direct.set(path.relative(stage, dest).split(path.sep).join('/'), f.abs);
         }
         copied.push(f);
       } catch (e) {
@@ -264,6 +310,11 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     for (const db of snapshotted) {
       for (const suffix of ['-wal', '-shm', '-journal']) {
         const p = path.join(destRoot, ...(db + suffix).split('/'));
+        const key = path.relative(stage, p).split(path.sep).join('/');
+        if (direct.delete(key)) {
+          const idx = copied.findIndex((c) => c.rel === db + suffix);
+          if (idx >= 0) copied.splice(idx, 1);
+        }
         if (await exists(p)) {
           await fsp.rm(p, { force: true });
           const idx = copied.findIndex((c) => c.rel === db + suffix);
@@ -274,6 +325,66 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     progress({ phase: 'collect', tool, done: sized.length, total: sized.length, bytesDone: bytesTotal, bytesTotal });
     return copied;
   }
+}
+
+/**
+ * Stream one file into the archive as an entry of exactly `size` bytes, hashing what is written.
+ * A file that grows meanwhile is cut at `size`; one that shrinks or fails is padded and reported.
+ */
+async function addEntry(
+  pack: tar.Pack,
+  name: string,
+  abs: string,
+  size: number,
+  mtime: Date,
+  mode: number,
+  signal?: AbortSignal,
+): Promise<{ sha256: string; error?: undefined } | { error: string; sha256?: undefined }> {
+  const { createHash } = await import('node:crypto');
+  const entry = new tar.ReadEntry(new tar.Header({ path: name, mode: mode || 0o644, size, mtime, type: 'File' }));
+  pack.add(entry);
+  const hash = createHash('sha256');
+  if (size === 0) {
+    entry.end();
+    return { sha256: hash.digest('hex') };
+  }
+  let n = 0;
+  let error: string | undefined;
+  await new Promise<void>((resolve) => {
+    const rs = fs.createReadStream(abs, { start: 0, end: size - 1, highWaterMark: 1 << 20 });
+    const onAbort = () => rs.destroy(new Error('aborted'));
+    signal?.addEventListener('abort', onAbort, { once: true });
+    rs.on('data', (c: string | Buffer) => {
+      const chunk = c as Buffer;
+      hash.update(chunk);
+      n += chunk.length;
+      if (!entry.write(chunk)) {
+        rs.pause();
+        entry.once('drain', () => rs.resume());
+      }
+    });
+    const done = (e?: Error) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (e) error = (e as NodeJS.ErrnoException).code ?? e.message;
+      resolve();
+    };
+    rs.on('end', () => done());
+    rs.on('error', done);
+  });
+  if (n < size) {
+    // Keep the archive valid: fill the rest of the entry.
+    error ??= 'file shrank while reading';
+    let left = size - n;
+    const zero = Buffer.alloc(Math.min(left, 1 << 20));
+    while (left > 0) {
+      const c = zero.subarray(0, Math.min(left, zero.length));
+      if (!entry.write(c)) await new Promise((r) => entry.once('drain', r));
+      left -= c.length;
+    }
+  }
+  entry.end();
+  signal?.throwIfAborted();
+  return error ? { error } : { sha256: hash.digest('hex') };
 }
 
 async function detectClaudeProjects(

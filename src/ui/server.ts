@@ -292,11 +292,12 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const codex = bool(b.codex, true);
       if (!claude && !codex) throw new HttpError(400, 'Pick Claude Code, Codex or both.');
       const history = bool(b.history, true);
+      const keepSecrets = bool(b.keepSecrets, false);
       return {
         out,
         job: startJob(async (onProgress, signal) => {
           await fsp.mkdir(path.dirname(out), { recursive: true });
-          const res = await exportBundle(loc, { out, claude, codex, history, onProgress, signal, log });
+          const res = await exportBundle(loc, { out, claude, codex, history, keepSecrets, onProgress, signal, log });
           const st = await fsp.stat(res.out);
           return { out: res.out, bytes: st.size, manifest: res.manifest, skipped: res.skipped };
         }),
@@ -326,7 +327,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       return {
         job: startJob(async (onProgress, signal) => {
           const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, allowRunning, onProgress, signal, log });
-          return { backupDir: res.backupDir, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings };
+          return { backupDir: res.backupDir, backedUp: res.backedUp, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings };
         }),
       };
     },

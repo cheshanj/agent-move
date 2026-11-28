@@ -74,7 +74,7 @@ const S = {
   screen: 'home',
   state: null,
   error: null,
-  exp: { claude: true, codex: true, history: true, out: '' },
+  exp: { claude: true, codex: true, history: true, keepSecrets: false, out: '' },
   run: null,
   expResult: null,
   imp: { file: '', label: '', isUpload: false, plan: null, rows: [], busy: false },
@@ -214,13 +214,14 @@ const views = {
         <span class="t"><b>${title}</b><span>${found ? desc : 'Not found on this computer'}</span></span><span class="num">${found ? meta : ''}</span></label>`;
     const free = S.state.freeBytes;
     // Export stages a copy before packing, so it needs about twice the size for a moment.
-    const lowSpace = free != null && free < bytes * 2.1;
+    const lowSpace = free != null && free < bytes * 1.1;
     return `
       <header><h2>Choose what to move</h2><p>Everything found is selected. Untick what you want to leave behind.</p></header>
       <div class="rows">
         ${box('c-claude', e.claude, c.found, 'Claude Code', 'Settings, CLAUDE.md, skills, agents, hooks, MCP servers, project memory', `${plural(c.fileCount, 'file')} · ${plural(c.projectCount, 'project')}`)}
         ${box('c-codex', e.codex, x.found, 'Codex', 'config.toml, AGENTS.md, prompts, trusted projects', `${plural(x.fileCount, 'file')} · ${plural(x.projectCount, 'project')}`)}
         ${box('c-history', e.history, c.historyFileCount + x.historyFileCount > 0, 'Chat history', 'Past conversations and sessions, so you can resume them', mb(c.historyBytes + x.historyBytes))}
+        ${box('c-secrets', e.keepSecrets, true, 'Saved keys in MCP servers', 'API keys and tokens in MCP server settings. Off: they are blanked and you re-enter them on the new computer.', '')}
       </div>
       <div class="sizebar" role="img" aria-label="File size about ${mb(bytes)}">
         <div class="label">File size · about ${mb(bytes)}</div>
@@ -232,12 +233,12 @@ const views = {
           <li>${ic('settings')}Settings and MCP servers</li><li>${ic('skills')}Skills, agents and hooks</li><li>${ic('memory')}CLAUDE.md, AGENTS.md, memory</li>
           <li>${ic('chat')}Chat history${e.history ? '' : ' <span class="muted">(off)</span>'}</li></ul></div>
         <div class="stay"><span class="label">Stays on this computer</span><ul>
-          <li>${ic('key')}Login tokens</li><li>${ic('cache')}Caches and logs</li><li>${ic('laptop')}Per-machine state</li></ul></div>
+          <li>${ic('key')}Login tokens</li>${e.keepSecrets ? '' : `<li>${ic('key')}Saved keys in MCP servers</li>`}<li>${ic('cache')}Caches and logs</li><li>${ic('laptop')}Per-machine state</li></ul></div>
       </div>
       <div class="field stack"><label class="label" for="out">Save to</label>
         <div class="path">${ic('folder')}<input id="out" value="${esc(tilde(e.out))}" spellcheck="false" autocomplete="off"></div>
         <span class="num">An existing file is never replaced; a number is added to the name instead.${free != null ? ` ${mb(free)} free on this drive.` : ''}</span>
-        ${lowSpace ? `<div class="note warn">${ic('alert')}<span><b>This drive may be too full.</b> Saving needs about ${mb(bytes * 2)} free while it works (${mb(bytes)} when done). Pick another drive or untick chat history.</span></div>` : ''}
+        ${lowSpace ? `<div class="note warn">${ic('alert')}<span><b>This drive may be too full.</b> The file needs up to ${mb(bytes)}. Pick another drive or untick chat history.</span></div>` : ''}
       </div>
       ${errorNote()}
       <div class="actions"><button class="btn primary" type="button" id="do-export" ${files ? '' : 'disabled'}>${ic('bundle')}Save ${plural(files, 'file')} · ${mb(bytes)}</button><button class="btn link" type="button" data-go="home">Back</button></div>`;
@@ -245,7 +246,7 @@ const views = {
 
   exportRun() {
     return `
-      <header><h2>Saving the file</h2><p>This takes a few seconds to a few minutes, depending on how much history you have.</p></header>
+      <header><h2>Saving the file</h2><p>A large setup with chat history can take 5 to 10 minutes. You can cancel at any time.</p></header>
       ${progressBlock()}
       <div class="path">${ic('folder')}<span>${esc(tilde(S.exp.out))}</span></div>
       ${cancelRow()}`;
@@ -256,7 +257,8 @@ const views = {
     const m = r.manifest;
     const parts = [m.claude && 'Claude Code', m.codex && 'Codex', m.includesHistory && 'chat history'].filter(Boolean);
     return `
-      <header><h2>Saved. Now copy the file to your new computer.</h2><p>Use a USB drive, AirDrop, or a private cloud folder. It holds your chat history in plain form, so don't email it or post it anywhere.</p></header>
+      <header><h2>Saved. Now copy the file to your new computer.</h2><p>Use a USB drive, AirDrop, or a private cloud folder. ${m.includesHistory ? "It holds your chat history unencrypted, so don't email it or post it anywhere." : 'Keep it private: it holds your settings and memory files.'}</p></header>
+      ${secretsNote(m.strippedSecrets, 'export')}
       ${flowDiagram('file')}
       <dl class="facts"><dt>File</dt><dd class="mono">${esc(tilde(r.out))}</dd><dt>Size</dt><dd>${mb(r.bytes)} · ${plural((m.claude?.fileCount || 0) + (m.codex?.fileCount || 0), 'file')}</dd><dt>Contains</dt><dd>${esc(parts.join(', '))}</dd></dl>
       ${m.errors?.length ? `<div class="note warn">${ic('alert')}<span><b>${plural(m.errors.length, 'file')} couldn't be read and ${m.errors.length === 1 ? 'is' : 'are'} not in the file.</b><ul class="left-out">${m.errors.map((x) => `<li>${esc(tilde(x.path))}: ${esc(x.message)}</li>`).join('')}</ul></span></div>` : ''}
@@ -315,6 +317,7 @@ const views = {
       ${m.warnings.length ? `<div class="note warn">${ic('alert')}<span><b>From the old computer:</b><ul>${m.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
       ${m.errors?.length ? `<div class="note warn">${ic('alert')}<span><b>This file is incomplete.</b> The old computer couldn't read ${plural(m.errors.length, 'file')}, so ${m.errors.length === 1 ? 'it isn\u2019t' : 'they aren\u2019t'} included.</span></div>` : ''}
       ${plan.invalidNames?.length ? `<div class="note warn">${ic('alert')}<span><b>${plural(plan.invalidNames.length, 'file')} can't be created on this computer and will be skipped.</b><ul class="left-out">${plan.invalidNames.map((x) => `<li>${esc(x.path)}: ${esc(x.problem)}</li>`).join('')}</ul></span></div>` : ''}
+      ${secretsNote(m.strippedSecrets, 'review')}
       ${runningNote(S.imp.running, true)}
       ${needNote(plan, S.imp.freeBytes)}
       ${errorNote()}
@@ -342,15 +345,16 @@ const views = {
       <header><h2>Everything is in place. Sign in to finish.</h2><p>Login tokens were left on the old computer on purpose. You need to sign in once in each tool on this computer.</p></header>
       ${flowDiagram('new')}
       <div class="signin">${signins.join('')}</div>
+      ${secretsNote(r.plan.manifest.strippedSecrets, 'done')}
       ${r.warnings?.length ? `<div class="note warn">${ic('alert')}<span><b>Worth knowing:</b><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
-      <dl class="facts"><dt>Written</dt><dd>${plural(r.filesWritten, 'file')}${rewritten ? `, ${plural(rewritten, 'project path')} rewritten` : ''}</dd>${r.backupDir ? `<dt>Backup</dt><dd class="mono">${esc(tilde(r.backupDir))}</dd>` : ''}</dl>
+      <dl class="facts"><dt>Written</dt><dd>${plural(r.filesWritten, 'file')}${rewritten ? `, ${plural(rewritten, 'project path')} rewritten` : ''}</dd>${r.backupDir && r.backedUp?.length ? `<dt>Backup</dt><dd class="mono">${esc(tilde(r.backupDir))}</dd>` : `<dt>Backup</dt><dd>Nothing to back up. This computer had no earlier setup.</dd>`}</dl>
       ${S.undo?.done ? `<div class="note ok">${ic('undo')}<span><b>Import undone.</b> The files that were there before are back. What the import wrote is kept in <span class="mono">${esc(tilde(S.undo.done.setAsideDir))}</span>.</span></div>` : ''}
       ${S.undo?.done ? '' : S.imp.deleted ? `<div class="note ok">${ic('check')}<span>Deleted <span class="mono">${esc(tilde(S.imp.file))}</span>. Delete it from the old computer too.</span></div>`
         : `<div class="note ok">${ic('check')}<span>You can now delete <span class="mono">${esc(S.imp.label)}</span> from both computers.</span></div>`}
       ${errorNote()}
       <div class="actions">
         ${!S.imp.isUpload && !S.imp.deleted ? `<button class="btn primary" type="button" id="delete-bundle">${ic('trash')}${S.imp.confirmDelete ? 'Click again to delete' : 'Delete the file'}</button>` : ''}
-        ${r.backupDir && !S.undo?.done ? `<button class="btn link" type="button" id="undo-import">${ic('undo')}${S.undo?.confirm ? 'Click again to undo the import' : 'Undo import'}</button>` : ''}
+        ${r.backupDir && r.backedUp?.length && !S.undo?.done ? `<button class="btn link" type="button" id="undo-import">${ic('undo')}${S.undo?.confirm ? 'Click again to undo the import' : 'Undo import'}</button>` : ''}
       </div>`;
   },
 
@@ -382,6 +386,21 @@ function status(r) {
   return r.exists ? `<span class="pill ok">${ic('check')}Found</span>` : `<span class="pill warn">${ic('alert')}Not here yet</span>`;
 }
 
+function secretsNote(list, where) {
+  if (!list?.length) return '';
+  const head = {
+    export: `${plural(list.length, 'saved key was', 'saved keys were')} blanked, not copied.`,
+    review: `${plural(list.length, 'saved key was', 'saved keys were')} left out of this file.`,
+    done: `Re-enter ${plural(list.length, 'saved key')} on this computer.`,
+  }[where];
+  const tail = {
+    export: `You'll re-enter ${list.length === 1 ? 'it' : 'them'} on the new computer. To copy ${list.length === 1 ? 'it' : 'them'} instead, go back and tick Saved keys in MCP servers.`,
+    review: 'If this computer already has a value for one, it is kept. Otherwise you re-enter it after importing.',
+    done: 'They were left out of the file on purpose. Ones this computer already had were kept.',
+  }[where];
+  return `<div class="note ${where === 'done' ? 'warn' : ''}">${ic('key')}<span><b>${head}</b> ${tail}<ul class="left-out">${list.map((k) => `<li>${esc(k)}</li>`).join('')}</ul></span></div>`;
+}
+
 /* ---------- progress ---------- */
 const PHASE = { collect: 'Collecting', pack: 'Packing', unpack: 'Opening the file', backup: 'Backing up current files', write: 'Writing' };
 const TOOL = { claude: 'Claude Code', codex: 'Codex' };
@@ -390,7 +409,19 @@ function progressText(e) {
   const what = [PHASE[e.phase] || e.phase, e.tool && TOOL[e.tool]].filter(Boolean).join(' ');
   const count = e.total > 1 ? ` · ${n(e.done)} of ${plural(e.total, 'file')}` : '';
   const bytes = e.bytesTotal ? ` · ${mb(e.bytesDone || 0)} of ${mb(e.bytesTotal)}` : '';
-  return what + count + bytes;
+  return what + count + bytes + eta(e);
+}
+/** "about 3 min left", from the byte rate of the current phase once it has run a few seconds. */
+function eta(e) {
+  const r = S.run;
+  if (!r || !e.bytesTotal) return '';
+  const now = Date.now();
+  if (r.phase !== e.phase) { r.phase = e.phase; r.t0 = now; r.b0 = e.bytesDone || 0; return ''; }
+  const dt = (now - r.t0) / 1000, db = (e.bytesDone || 0) - r.b0;
+  if (dt < 5 || db <= 0) return '';
+  const left = ((e.bytesTotal - (e.bytesDone || 0)) / db) * dt;
+  if (left < 45) return ' · under a minute left';
+  return ` · about ${Math.round(left / 60)} min left`;
 }
 function progressBlock() {
   const e = S.run?.last;
@@ -424,7 +455,7 @@ async function loadState() {
 async function doExport() {
   S.exp.out = $('#out')?.value.trim() || S.exp.out;
   try {
-    const { job, out } = await api('/api/export', { claude: S.exp.claude, codex: S.exp.codex, history: S.exp.history, out: S.exp.out });
+    const { job, out } = await api('/api/export', { claude: S.exp.claude, codex: S.exp.codex, history: S.exp.history, keepSecrets: S.exp.keepSecrets, out: S.exp.out });
     if (out) S.exp.out = out;
     S.run = { last: null, job };
     go('exportRun');
@@ -641,6 +672,7 @@ document.addEventListener('change', (e) => {
   if (id === 'c-claude') S.exp.claude = e.target.checked;
   else if (id === 'c-codex') S.exp.codex = e.target.checked;
   else if (id === 'c-history') S.exp.history = e.target.checked;
+  else if (id === 'c-secrets') S.exp.keepSecrets = e.target.checked;
   else if (id === 'picker') return uploadAndOpen(e.target.files?.[0]);
   else return;
   S.exp.out = $('#out')?.value ?? S.exp.out;

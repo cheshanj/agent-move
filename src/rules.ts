@@ -14,6 +14,9 @@ export const CLAUDE_EXCLUDE_TOP = new Set([
   'debug', // debug logs
   'telemetry', // queued telemetry
   'cache', // regenerated caches
+  'backups', // automatic copies of ~/.claude.json, which hold the account/login fields
+  '.claude.json', // a stray copy of the state file inside ~/.claude; only the sanitized one travels
+  'policy-limits', // per-account limits fetched from the server
 ]);
 
 /** Top-level entries in ~/.codex that are never copied. */
@@ -24,6 +27,8 @@ export const CODEX_EXCLUDE_TOP = new Set([
   '.sandbox',
   '.sandbox-bin',
   'cache',
+  'installation_id', // per-install id; the new machine makes its own
+  'cap_sid', // Windows sandbox capability SID for this machine
   'log', // logs
   'tmp',
   '.tmp',
@@ -35,17 +40,22 @@ const CODEX_EXCLUDE_TOP_PATTERN = /^(.*-locks|logs_\d+\.sqlite.*|sandbox.*\.log|
 /** File names that look like secrets anywhere in the tree. */
 const SECRET_FILE = /(^|\/)(\.env(\..*)?|[^/]*\.(key|pem|p12|pfx))$/i;
 
-/** Directory names that are never copied at any depth (build/dep caches). */
-const SKIP_DIR_ANYWHERE = new Set(['node_modules', '.git']);
-
 export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean): boolean {
   const parts = rel.split('/');
   if (excludeTop.has(parts[0]!)) return true;
   if (excludeTop === CODEX_EXCLUDE_TOP && CODEX_EXCLUDE_TOP_PATTERN.test(parts[0]!)) return true;
   const name = parts[parts.length - 1]!;
-  if (isDir && SKIP_DIR_ANYWHERE.has(name) && !rel.startsWith('plugins/')) return true;
+  if (isDir && name === 'node_modules') return true; // reinstallable, and often platform-specific
+  if (isDir && name === '.git' && !rel.startsWith('plugins/')) return true; // marketplace clones keep theirs
+  if (isDir && name === '.remote-plugin-install-staging') return true; // half-finished plugin installs
+  if (/^logs_\d+\.sqlite/i.test(name)) return true; // Codex log databases, at any depth
+  if (!isDir && /^remote-settings/i.test(name)) return true; // managed settings cached from the server
+  if (!isDir && /\.bak$|\.bak\.|\.backup(\.\d+)?$/i.test(name)) return true; // editor/app backup copies
+  if (!isDir && /-active\.\d+(\.\d+)?$/.test(name)) return true; // per-process markers, e.g. .caveman-active.<pid>.<ts>
   if (!isDir && SECRET_FILE.test(rel)) return true;
   if (!isDir && /\.lock$/.test(name)) return true;
+  // Leftover temp files from interrupted atomic writes, e.g. .codex-global-state.json.tmp-1234
+  if (!isDir && /\.tmp(-[^/]*)?$/i.test(name)) return true;
   // Earlier agent-move bundles saved inside a config folder must not be packed again.
   if (!isDir && /\.agentmove\.tgz$/i.test(name)) return true;
   return false;
@@ -62,7 +72,10 @@ const CLAUDE_JSON_DROP = [
   /^s1mAccessCache$/,
 ];
 
-const SECRET_KEY = /token|api_?key|secret|passw(or)?d|credential|bearer/i;
+const SECRET_KEY_RE = /token|api_?key|secret|passw(or)?d|credential|bearer|authorization|private_?key/i;
+/** Names that mention a secret but hold none: dates, counts, env var names, file paths. */
+const NOT_SECRET_RE = /(date|_at|At|count|env_?var|EnvVar|url|uri|path|file|enabled|type|expiry|expires|helper)$/i;
+export const isSecretKey = (k: string) => SECRET_KEY_RE.test(k) && !NOT_SECRET_RE.test(k);
 
 export interface SanitizeResult {
   value: Record<string, unknown>;
@@ -94,7 +107,7 @@ export function findSecretLikeKeys(value: unknown, prefix = ''): string[] {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     for (const [k, v] of Object.entries(value)) {
       const p = prefix ? `${prefix}.${k}` : k;
-      if (typeof v === 'string' && v.length > 0 && SECRET_KEY.test(k)) hits.push(p);
+      if (typeof v === 'string' && v.length > 0 && isSecretKey(k)) hits.push(p);
       else hits.push(...findSecretLikeKeys(v, p));
     }
   } else if (Array.isArray(value)) {
@@ -114,10 +127,10 @@ export function findSecretLikeTomlKeys(text: string): string[] {
       continue;
     }
     const kv = /^\s*([A-Za-z0-9_\-"]+)\s*=\s*["']/.exec(line);
-    if (kv && SECRET_KEY.test(kv[1]!)) hits.push(section ? `${section}.${kv[1]}` : kv[1]!);
+    if (kv && isSecretKey(kv[1]!.replace(/"/g, ''))) hits.push(section ? `${section}.${kv[1]}` : kv[1]!);
     // inline tables: env = { OPENAI_API_KEY = "..." }
     for (const m of line.matchAll(/([A-Za-z0-9_\-]+)\s*=\s*"[^"]+"/g)) {
-      if (m.index !== kv?.index && SECRET_KEY.test(m[1]!) && m[1] !== kv?.[1]) {
+      if (m.index !== kv?.index && isSecretKey(m[1]!) && m[1] !== kv?.[1]) {
         hits.push(section ? `${section}.${m[1]}` : m[1]!);
       }
     }
@@ -140,9 +153,12 @@ export function isClaudeHistoryFile(rel: string): boolean {
   );
 }
 
+/** Codex's conversation-history database (can be several GB). */
+export const CODEX_HISTORY_DB = /^thread_history_\d+\.sqlite(-(wal|shm|journal))?$/i;
+
 export function isCodexHistoryFile(rel: string): boolean {
   const top = rel.split('/')[0];
-  return top === 'sessions' || top === 'archived_sessions' || rel === 'history.jsonl';
+  return top === 'sessions' || top === 'archived_sessions' || rel === 'history.jsonl' || CODEX_HISTORY_DB.test(rel);
 }
 
 /** Trusted project paths from a Codex config.toml (`[projects."<path>"]`). */
@@ -166,4 +182,48 @@ export function windowsNameProblem(rel: string): string | null {
     if (/[ .]$/.test(part)) return `"${part}" ends with a space or dot`;
   }
   return null;
+}
+
+/**
+ * Blank out secret-looking values in MCP server definitions (env, headers, bearer
+ * tokens) so API keys don't travel. Returns the new value and the dotted paths blanked.
+ */
+export function stripMcpSecretsJson(value: unknown): { value: unknown; stripped: string[] } {
+  const stripped: string[] = [];
+  const walk = (v: unknown, pathParts: string[], inMcp: boolean): unknown => {
+    if (Array.isArray(v)) return v.map((x, i) => walk(x, [...pathParts, String(i)], inMcp));
+    if (!v || typeof v !== 'object') return v;
+    const out: Record<string, unknown> = {};
+    for (const [k, x] of Object.entries(v)) {
+      const here = [...pathParts, k];
+      const mcp = inMcp || k === 'mcpServers';
+      if (mcp && typeof x === 'string' && x.length > 0 && isSecretKey(k) && !/^\$\{[^}]+\}$/.test(x)) {
+        out[k] = '';
+        stripped.push(here.join('.'));
+      } else out[k] = walk(x, here, mcp);
+    }
+    return out;
+  };
+  return { value: walk(value, [], false), stripped };
+}
+
+/** Same for Codex config.toml: blank secret values inside [mcp_servers.*] sections. */
+export function stripMcpSecretsToml(text: string): { text: string; stripped: string[] } {
+  const stripped: string[] = [];
+  let section = '';
+  const lines = text.split('\n').map((line) => {
+    const sec = /^\s*\[+\s*([^\]]+?)\s*\]+/.exec(line);
+    if (sec) {
+      section = sec[1]!.replace(/["']/g, '');
+      return line;
+    }
+    if (!/^mcp_servers\./.test(section) || /^\s*#/.test(line)) return line;
+    return line.replace(/([A-Za-z0-9_\-]+|"[^"\n]+")(\s*=\s*)("(?:[^"\\\n]|\\.)*"|'[^'\n]*')/g, (whole, key: string, eq: string, val: string) => {
+      const k = key.replace(/"/g, '');
+      if (!isSecretKey(k) || val.length <= 2 || /^["']\$\{[^}]+\}["']$/.test(val)) return whole;
+      stripped.push(`${section}.${k}`);
+      return `${key}${eq}""`;
+    });
+  });
+  return { text: lines.join('\n'), stripped };
 }
