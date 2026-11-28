@@ -176,10 +176,12 @@ test('import unpacks next to the destination and leaves nothing behind', async (
     await exportBundle(resolveLocations({ home: path.join(root, 'old') }, {}), { out: bundle, claude: true, codex: false, history: true });
     const newHome = path.join(root, 'new');
     const seen = new Set<string>();
-    await importBundle(bundle, resolveLocations({ home: newHome }, {}), {
+    const res = await importBundle(bundle, resolveLocations({ home: newHome }, {}), {
       maps: [], dryRun: false, allowRunning: true, backup: true, claude: true, codex: false,
       onProgress: async () => { for (const n of await fs.readdir(newHome).catch(() => [])) seen.add(n); },
     });
+    assert.equal(res.backupDir, null, 'nothing existed, so no backup is kept');
+    await assert.rejects(fs.access(path.join(newHome, '.agent-move-backups')));
     assert.equal((await fs.readFile(path.join(newHome, '.claude', 'big.bin'), 'utf8')).length, 100000);
     const left = (await fs.readdir(newHome)).filter((n) => n.startsWith('.agent-move-unpack-'));
     assert.deepEqual(left, []);
