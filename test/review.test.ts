@@ -197,3 +197,13 @@ test('the bundle is owner-only from the start', { skip: process.platform === 'wi
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('long ids under identifier-like names are not treated as secrets', () => {
+  const id = 'a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8';
+  assert.equal(looksLikeSecretValue(id, 'CANVAS_ENVIRONMENT_ID'), false);
+  assert.equal(looksLikeSecretValue(id, 'workspaceId'), false);
+  assert.equal(looksLikeSecretValue('sk-ant-api03-abcdefghijklmnop', 'CANVAS_ENVIRONMENT_ID'), true, 'known token shapes still count');
+  assert.equal(looksLikeSecretValue(id, 'X'), true);
+  const r = stripMcpSecretsToml(`[mcp_servers.canvas.env]\nCANVAS_ENVIRONMENT_ID = "${id}"\n`);
+  assert.equal(r.stripped.length, 0);
+});
