@@ -123,7 +123,8 @@ test('export then import onto a machine with a different home and code folder', 
     assert.equal(cj.oauthAccount.emailAddress, 'new@example.com');
     assert.equal(cj.userID, 'new');
     assert.equal(cj.numStartups, 5);
-    assert.deepEqual(Object.keys(cj.projects), [newProj]);
+    // Claude Code on Windows keys projects as C:/Users/...
+    assert.deepEqual(Object.keys(cj.projects), [process.platform === 'win32' ? newProj.replace(/\\/g, '/') : newProj]);
 
     // Codex trusted project + session cwd rewritten.
     const toml = await read(path.join(newHome, '.codex', 'config.toml'));
