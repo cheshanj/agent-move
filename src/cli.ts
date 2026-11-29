@@ -114,7 +114,13 @@ async function main(argv: string[]): Promise<number> {
       if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port < 65536)) throw new Error(`Invalid --port "${values.port}".`);
       const ui = await startUi({ loc, port, open: !values['no-open'], log: (m) => console.error(m) });
       console.log(`agent-move is open in your browser.\nIf it didn't open, go to: ${ui.url}\n\nPress Ctrl+C to stop. It also stops on its own a minute after you close the window.`);
-      const stop = () => void ui.close();
+      // Closing cancels a running export/import and waits for its cleanup or rollback.
+      // A second Ctrl+C quits at once.
+      const stop = () => {
+        console.error('Stopping... (a running import is rolled back first; press Ctrl+C again to quit at once)');
+        process.once('SIGINT', () => process.exit(130));
+        void ui.close();
+      };
       process.once('SIGINT', stop);
       process.once('SIGTERM', stop);
       await ui.done;

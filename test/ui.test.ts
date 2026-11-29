@@ -99,7 +99,7 @@ test('local app: token and host checks, then export, plan, import and undo over 
     const impDone = await waitJob(baseB, b.token, imp.job);
     assert.equal(impDone.type, 'done', JSON.stringify(impDone.data));
     assert.equal(await fs.readFile(path.join(newHome, '.claude', 'CLAUDE.md'), 'utf8'), 'rules');
-    const undo = await post(baseB, b.token, '/api/undo', { dir: impDone.data.backupDir });
+    const undo = await post(baseB, b.token, '/api/undo', { dir: impDone.data.backupDir, allowRunning: true });
     assert.equal(undo.status, 200);
     assert.equal(await fs.readFile(path.join(newHome, '.claude', 'CLAUDE.md'), 'utf8'), 'old rules on new machine');
     assert.equal((await post(baseB, b.token, '/api/undo', { dir: root })).status, 400);

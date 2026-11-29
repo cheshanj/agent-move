@@ -55,6 +55,8 @@ type Job = {
   finished: boolean;
   listeners: Set<http.ServerResponse>;
   abort: AbortController;
+  /** Settles once the job has finished, including any rollback after a cancel. */
+  promise?: Promise<void>;
   failure?: { message: string; name: string; running?: unknown; needed?: number; free?: number };
 };
 
@@ -223,7 +225,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     const send = (type: string, data: unknown) => {
       for (const l of job.listeners) l.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
     };
-    run((e) => {
+    job.promise = run((e) => {
       job.events.push(e);
       if (job.events.length > 50) job.events.splice(0, job.events.length - 50);
       send('progress', e);
@@ -343,10 +345,21 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     },
 
     'POST /api/undo': async (b) => {
+      if (busy) throw new HttpError(409, 'An export or import is still running. Wait for it to finish, or cancel it, then undo.');
       const dir = path.resolve(str(b.dir, 'backup'));
       const known = (await listBackups(loc)).some((e) => path.resolve(e.dir) === dir);
       if (!known) throw new HttpError(400, 'That backup is not in ~/.agent-move-backups.');
-      return restoreBackup(dir);
+      if (!bool(b.allowRunning, false)) {
+        const running = await findRunningAgents();
+        if (running.length) throw new HttpError(409, 'Close Claude Code and Codex before undoing, so none of their files are in use.');
+      }
+      busy = true;
+      try {
+        return await restoreBackup(dir);
+      } finally {
+        busy = false;
+        armIdle();
+      }
     },
 
     'POST /api/reveal': async (b) => {
@@ -362,6 +375,8 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     },
 
     'POST /api/quit': async () => {
+      // Quitting mid-import would leave a half-written profile; cancel first (which rolls back).
+      if (busy) throw new HttpError(409, 'An export or import is still running. Cancel it first, then quit.');
       setTimeout(() => void close(), 50);
       return { ok: true };
     },
@@ -370,13 +385,33 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
   async function handleUpload(req: http.IncomingMessage, url: URL): Promise<unknown> {
     const name = path.basename(url.searchParams.get('name') || 'bundle.tgz').replace(/[^\w.-]/g, '_');
     const dest = path.join(uploadDir, `${crypto.randomBytes(4).toString('hex')}-${name}`);
-    await new Promise<void>((resolve, reject) => {
-      const ws = fs.createWriteStream(dest);
-      req.pipe(ws);
-      ws.on('finish', resolve);
-      ws.on('error', reject);
-      req.on('error', reject);
-    });
+    // Stop before an upload fills the drive (bundles with history can be many GB).
+    const free = await freeBytes(uploadDir);
+    const limit = free === null ? Infinity : free - 512 * 1024 * 1024;
+    const declared = Number(req.headers['content-length'] ?? 0);
+    if (declared > limit) throw new HttpError(413, `Not enough free space for this file (${Math.round(Math.max(free ?? 0, 0) / 1048576)} MB free). Pick it from its folder instead of uploading.`);
+    let received = 0;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ws = fs.createWriteStream(dest);
+        req.on('data', (c: Buffer) => {
+          received += c.length;
+          if (received > limit) {
+            req.unpipe(ws);
+            ws.destroy();
+            reject(new HttpError(413, 'Not enough free space for this file. Pick it from its folder instead of uploading.'));
+          }
+        });
+        req.pipe(ws);
+        ws.on('finish', resolve);
+        ws.on('error', reject);
+        req.on('error', reject);
+        req.on('aborted', () => reject(new HttpError(400, 'The upload was interrupted.')));
+      });
+    } catch (e) {
+      await fsp.rm(dest, { force: true }).catch(() => {});
+      throw e;
+    }
     uploads.add(dest);
     return { file: dest, name };
   }
@@ -491,6 +526,11 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     if (closed) return;
     closed = true;
     clearTimeout(idleTimer);
+    // A running import is cancelled and allowed to roll back (and an export to remove its partial
+    // file) before the process can exit; otherwise a half-written profile would be left behind.
+    const running = [...jobs.values()].filter((j) => !j.finished);
+    for (const j of running) j.abort.abort();
+    await Promise.all(running.map((j) => j.promise?.catch(() => {})));
     for (const r of presence) r.end();
     for (const j of jobs.values()) for (const l of j.listeners) l.end();
     server.closeAllConnections?.();
