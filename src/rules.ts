@@ -1,3 +1,4 @@
+import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 /**
  * What gets copied, what is left out, and how ~/.claude.json is cleaned.
  * Relative paths use '/' separators.
@@ -22,6 +23,7 @@ export const CLAUDE_EXCLUDE_TOP = new Set([
 /** Top-level entries in ~/.codex that are never copied. */
 export const CODEX_EXCLUDE_TOP = new Set([
   'auth.json', // login tokens / API key
+  '.credentials.json', // MCP OAuth tokens when the OS keyring isn't used
   'auth.json.bak', // older copy of the same
   '.sandbox-secrets', // sandbox credentials
   '.sandbox',
@@ -37,12 +39,14 @@ export const CODEX_EXCLUDE_TOP = new Set([
 /** Top-level Codex names matched by pattern: lock folders, log databases, sandbox logs, guards. */
 const CODEX_EXCLUDE_TOP_PATTERN = /^(.*-locks|logs_\d+\.sqlite.*|sandbox.*\.log|\.codex-provisioning-.*\.guard)$/;
 
-/** File names that look like secrets anywhere in the tree. */
-const SECRET_FILE = /(^|\/)(\.env(\..*)?|[^/]*\.(key|pem|p12|pfx))$/i;
+/** File names that look like secrets anywhere in the tree: login files, keys, .env files. */
+const SECRET_FILE = /(^|\/)(\.env(\..*)?|[^/]*\.(key|pem|p12|pfx)|\.?credentials(\.[^/]*)?\.json|auth\.json(\.[^/]*)?)$/i;
 
 export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean): boolean {
   const parts = rel.split('/');
   if (excludeTop.has(parts[0]!)) return true;
+  // Copies of the Claude state file (.claude.json.corrupted.<ts>, .claude.json.tmp.<pid>) hold the login too.
+  if (parts.length === 1 && /^\.claude\.json\./.test(parts[0]!)) return true;
   if (excludeTop === CODEX_EXCLUDE_TOP && CODEX_EXCLUDE_TOP_PATTERN.test(parts[0]!)) return true;
   const name = parts[parts.length - 1]!;
   if (isDir && name === 'node_modules') return true; // reinstallable, and often platform-specific
@@ -55,7 +59,7 @@ export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean)
   if (!isDir && SECRET_FILE.test(rel)) return true;
   if (!isDir && /\.lock$/.test(name)) return true;
   // Leftover temp files from interrupted atomic writes, e.g. .codex-global-state.json.tmp-1234
-  if (!isDir && /\.tmp(-[^/]*)?$/i.test(name)) return true;
+  if (!isDir && /\.tmp([.-][^/]*)?$/i.test(name)) return true;
   // Earlier agent-move bundles saved inside a config folder must not be packed again.
   if (!isDir && /\.agentmove\.tgz$/i.test(name)) return true;
   return false;
@@ -72,13 +76,29 @@ const CLAUDE_JSON_DROP = [
   /^s1mAccessCache$/,
 ];
 
-const SECRET_KEY_RE = /token|api_?key|secret|passw(or)?d|credential|bearer|authorization|private_?key/i;
+const SECRET_KEY_RE =
+  /token|api[-_ ]?key|secret|passw(or)?d|credential|bearer|authori[sz]ation|private[-_ ]?key|access[-_ ]?key|(^|[-_])(key|pat|pwd|pass)$/i;
 /** Names that mention a secret but hold none: dates, counts, env var names, file paths. */
-const NOT_SECRET_RE = /(date|_at|At|count|env_?var|EnvVar|url|uri|path|file|enabled|type|expiry|expires|helper)$/i;
+const NOT_SECRET_RE = /(date|_at|count|env_?var|url|uri|path|file|enabled|type|expiry|expires|helper)$/i;
+/** camelCase timestamps such as tokenRefreshedAt (case-sensitive, so GH_PAT still counts). */
+const CAMEL_AT_RE = /[a-z]At$/;
 /** A value that only references an environment variable, e.g. "Bearer ${GITHUB_TOKEN}" or "$env:KEY". */
 export const isPlaceholder = (v: string) => /\$\{[^}]+\}|\$env:\w+|^\$[A-Z_][A-Z0-9_]*$|%[A-Z_][A-Z0-9_]*%/i.test(v);
 
-export const isSecretKey = (k: string) => SECRET_KEY_RE.test(k) && !NOT_SECRET_RE.test(k);
+/** Well-known token prefixes (OpenAI, Anthropic, GitHub, GitLab, Slack, AWS, Google, npm, JWTs). */
+const TOKEN_PREFIX_RE = /^(Bearer\s+|Basic\s+|token\s+)?(sk-|sk_|rk_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-|AKIA|ASIA|AIza|ya29\.|npm_|eyJ[\w-]{8,}\.)/;
+const UUID_RE = /^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?$/i;
+
+/** A value that looks like a credential on its own, whatever its key is called. */
+export function looksLikeSecretValue(v: string): boolean {
+  const t = v.trim();
+  if (!t || isPlaceholder(t) || UUID_RE.test(t)) return false;
+  if (TOKEN_PREFIX_RE.test(t)) return true;
+  // Long random-looking strings: letters and digits, no path separators or spaces.
+  return t.length >= 32 && /^[A-Za-z0-9_\-+=.]+$/.test(t) && /\d/.test(t) && /[A-Za-z]/.test(t) && !/^\d+(\.\d+)*$/.test(t);
+}
+
+export const isSecretKey = (k: string) => SECRET_KEY_RE.test(k) && !NOT_SECRET_RE.test(k) && !CAMEL_AT_RE.test(k);
 
 export interface SanitizeResult {
   value: Record<string, unknown>;
@@ -102,43 +122,6 @@ export function sanitizeClaudeJson(input: Record<string, unknown>): SanitizeResu
 /** Keys kept from the destination's own ~/.claude.json when merging (its login stays put). */
 export function isMachineLocalClaudeKey(k: string): boolean {
   return CLAUDE_JSON_DROP.some((re) => re.test(k));
-}
-
-/** Find values whose key looks like a secret, e.g. API keys in MCP server env blocks. */
-export function findSecretLikeKeys(value: unknown, prefix = ''): string[] {
-  const hits: string[] = [];
-  if (value && typeof value === 'object' && !Array.isArray(value)) {
-    for (const [k, v] of Object.entries(value)) {
-      const p = prefix ? `${prefix}.${k}` : k;
-      if (typeof v === 'string' && v.length > 0 && isSecretKey(k) && !isPlaceholder(v)) hits.push(p);
-      else hits.push(...findSecretLikeKeys(v, p));
-    }
-  } else if (Array.isArray(value)) {
-    value.forEach((v, i) => hits.push(...findSecretLikeKeys(v, `${prefix}[${i}]`)));
-  }
-  return hits;
-}
-
-/** Same check for TOML text: `key = "value"` lines with secret-looking key names. */
-export function findSecretLikeTomlKeys(text: string): string[] {
-  const hits: string[] = [];
-  let section = '';
-  for (const line of text.split(/\r?\n/)) {
-    const sec = /^\s*\[+([^\]]+)\]+/.exec(line);
-    if (sec) {
-      section = sec[1]!.trim();
-      continue;
-    }
-    const kv = /^\s*([A-Za-z0-9_\-"]+)\s*=\s*["']/.exec(line);
-    if (kv && isSecretKey(kv[1]!.replace(/"/g, ''))) hits.push(section ? `${section}.${kv[1]}` : kv[1]!);
-    // inline tables: env = { OPENAI_API_KEY = "..." }
-    for (const m of line.matchAll(/([A-Za-z0-9_\-]+)\s*=\s*"[^"]+"/g)) {
-      if (m.index !== kv?.index && isSecretKey(m[1]!) && m[1] !== kv?.[1]) {
-        hits.push(section ? `${section}.${m[1]}` : m[1]!);
-      }
-    }
-  }
-  return [...new Set(hits)];
 }
 
 /** Claude Code names project history folders by replacing every non-alphanumeric char with '-'. */
@@ -187,46 +170,176 @@ export function windowsNameProblem(rel: string): string | null {
   return null;
 }
 
+/** Option names in MCP server `args` whose next value is a secret, e.g. --api-key sk-... */
+const SECRET_FLAG_RE = /^--?[\w-]*(key|token|secret|passw(or)?d|pat|auth|credential)[\w-]*$/i;
+
 /**
- * Blank out secret-looking values in MCP server definitions (env, headers, bearer
- * tokens) so API keys don't travel. Returns the new value and the dotted paths blanked.
+ * Blank credentials in a parsed config so they don't travel. Only the subtrees named in
+ * `roots` (keys at any depth) are scanned: MCP server definitions, and `env` blocks that
+ * can hold an Anthropic token. Inside them, a string is blanked when its key looks like a
+ * secret, or its value looks like a token. Command-line args after a secret-looking flag,
+ * URL passwords and secret-looking URL query values are blanked too. Placeholders such as
+ * ${VAR} are kept. Returns the new value and the dotted paths that were blanked.
  */
-export function stripMcpSecretsJson(value: unknown): { value: unknown; stripped: string[] } {
+export function stripSecretsJson(
+  value: unknown,
+  roots: string[] = ['mcpServers'],
+): { value: unknown; stripped: string[] } {
   const stripped: string[] = [];
-  const walk = (v: unknown, pathParts: string[], inMcp: boolean): unknown => {
-    if (Array.isArray(v)) return v.map((x, i) => walk(x, [...pathParts, String(i)], inMcp));
+  const scrub = (v: string, key: string | null, here: string): string => {
+    if (!v || isPlaceholder(v) && !/^[a-z][a-z0-9+.-]*:\/\//i.test(v)) return v;
+    if (key !== null && isSecretKey(key) && !/^(\d+|true|false|null)$/i.test(v.trim())) {
+      stripped.push(here);
+      return '';
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\/\S+$/i.test(v)) {
+      const r = scrubUrl(v);
+      if (r !== v) stripped.push(here);
+      return r;
+    }
+    if (looksLikeSecretValue(v)) {
+      stripped.push(here);
+      return '';
+    }
+    // --api-key=sk-..., API_KEY=sk-...
+    const kv = /^(--?[\w-]+|[A-Za-z_][\w-]*)=(.+)$/.exec(v);
+    if (kv && (isSecretKey(kv[1]!.replace(/^-+/, '')) || looksLikeSecretValue(kv[2]!)) && !isPlaceholder(kv[2]!)) {
+      stripped.push(here);
+      return `${kv[1]}=`;
+    }
+    return v;
+  };
+  const walk = (v: unknown, parts: string[], key: string | null, active: boolean): unknown => {
+    const here = parts.join('.');
+    if (typeof v === 'string') return active ? scrub(v, key, here) : v;
+    if (Array.isArray(v)) {
+      let secretNext = false;
+      return v.map((x, i) => {
+        const p = [...parts, String(i)];
+        if (active && typeof x === 'string') {
+          if (secretNext && !x.startsWith('-') && x && !isPlaceholder(x)) {
+            secretNext = false;
+            stripped.push(p.join('.'));
+            return '';
+          }
+          secretNext = SECRET_FLAG_RE.test(x) && !x.includes('=');
+          return scrub(x, null, p.join('.'));
+        }
+        secretNext = false;
+        return walk(x, p, null, active);
+      });
+    }
     if (!v || typeof v !== 'object') return v;
     const out: Record<string, unknown> = {};
-    for (const [k, x] of Object.entries(v)) {
-      const here = [...pathParts, k];
-      const mcp = inMcp || k === 'mcpServers';
-      if (mcp && typeof x === 'string' && x.length > 0 && isSecretKey(k) && !isPlaceholder(x)) {
-        out[k] = '';
-        stripped.push(here.join('.'));
-      } else out[k] = walk(x, here, mcp);
-    }
+    for (const [k, x] of Object.entries(v)) out[k] = walk(x, [...parts, k], k, active || roots.includes(k));
     return out;
   };
-  return { value: walk(value, [], false), stripped };
+  return { value: walk(value, [], null, false), stripped };
 }
 
-/** Same for Codex config.toml: blank secret values inside [mcp_servers.*] sections. */
-export function stripMcpSecretsToml(text: string): { text: string; stripped: string[] } {
-  const stripped: string[] = [];
-  let section = '';
-  const lines = text.split('\n').map((line) => {
-    const sec = /^\s*\[+\s*([^\]]+?)\s*\]+/.exec(line);
-    if (sec) {
-      section = sec[1]!.replace(/["']/g, '');
-      return line;
+/** MCP-only form kept for callers and tests: blanks secrets under `mcpServers`. */
+export const stripMcpSecretsJson = (value: unknown) => stripSecretsJson(value, ['mcpServers']);
+
+/** Blank the password and secret-looking query values of a URL. */
+function scrubUrl(v: string): string {
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    return v;
+  }
+  let changed = false;
+  if (u.password && !isPlaceholder(decodeURIComponent(u.password))) {
+    u.password = '';
+    changed = true;
+  }
+  for (const [k, val] of [...u.searchParams.entries()]) {
+    if (val && !isPlaceholder(val) && (isSecretKey(k) || /^(sig|signature|code|auth)$/i.test(k) || looksLikeSecretValue(val))) {
+      u.searchParams.set(k, '');
+      changed = true;
     }
-    if (!/^mcp_servers\./.test(section) || /^\s*#/.test(line)) return line;
-    return line.replace(/([A-Za-z0-9_\-]+|"[^"\n]+")(\s*=\s*)("(?:[^"\\\n]|\\.)*"|'[^'\n]*')/g, (whole, key: string, eq: string, val: string) => {
-      const k = key.replace(/"/g, '');
-      if (!isSecretKey(k) || val.length <= 2 || isPlaceholder(val)) return whole;
-      stripped.push(`${section}.${k}`);
-      return `${key}${eq}""`;
-    });
-  });
-  return { text: lines.join('\n'), stripped };
+  }
+  return changed ? u.toString() : v;
+}
+
+/** Report (without changing anything) the values that stripSecretsJson would blank. */
+export function findSecretLikeKeys(value: unknown, roots: string[] = ['mcpServers']): string[] {
+  return stripSecretsJson(value, roots).stripped;
+}
+
+/** Top-level tables in Codex config.toml that can hold credentials. */
+export const CODEX_SECRET_ROOTS = ['mcp_servers', 'model_providers'];
+
+/**
+ * Blank credentials in Codex config.toml under [mcp_servers.*] and [model_providers.*].
+ * The text is edited in place so comments and layout survive. The result is checked by
+ * parsing it: if any secret survived (multi-line strings, unusual layouts), the file is
+ * rebuilt from the parsed data instead, which drops its comments.
+ */
+export function stripMcpSecretsToml(text: string): { text: string; stripped: string[]; rebuilt?: boolean } {
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = parseToml(text) as Record<string, unknown>;
+  } catch {
+    // Not valid TOML (Codex couldn't read it either): still blank what the line pass finds.
+    const edited = stripTomlLines(text);
+    return { text: edited, stripped: edited === text ? [] : ['(config.toml is not valid TOML; secret-looking values were blanked)'] };
+  }
+  const want = stripSecretsJson(parsed, CODEX_SECRET_ROOTS);
+  if (!want.stripped.length) return { text, stripped: [] };
+  const edited = stripTomlLines(text);
+  try {
+    const check = stripSecretsJson(parseToml(edited) as Record<string, unknown>, CODEX_SECRET_ROOTS);
+    if (!check.stripped.length) return { text: edited, stripped: want.stripped };
+  } catch {
+    /* fall through to a rebuild */
+  }
+  return { text: stringifyToml(want.value as Record<string, unknown>) + '\n', stripped: want.stripped, rebuilt: true };
+}
+
+/** Line-based pass: blank secret-looking quoted values inside the credential tables. */
+function stripTomlLines(text: string): string {
+  let section = '';
+  const rootRe = new RegExp(`^(${CODEX_SECRET_ROOTS.join('|')})(\\.|$)`);
+  return text
+    .split('\n')
+    .map((line) => {
+      const sec = /^\s*\[+\s*([^\]]+?)\s*\]+/.exec(line);
+      if (sec) {
+        section = sec[1]!.replace(/["'\s]/g, '');
+        return line;
+      }
+      if (/^\s*#/.test(line)) return line;
+      // Dotted keys at the root, e.g. mcp_servers.x.env = { ... }
+      const dotted = /^\s*([\w-]+)\./.exec(line)?.[1] ?? '';
+      if (!rootRe.test(section) && !rootRe.test(dotted)) return line;
+      let flagBefore = false;
+      return line.replace(/(?:([A-Za-z0-9_\-]+|"[^"\n]+")(\s*=\s*))?("(?:[^"\\\n]|\\.)*"|'[^'\n]*')/g, (whole, key: string | undefined, eq: string | undefined, val: string) => {
+        const inner = val.slice(1, -1);
+        const k = key?.replace(/"/g, '');
+        const secret =
+          inner.length > 0 &&
+          !isPlaceholder(inner) &&
+          ((k !== undefined && isSecretKey(k)) || looksLikeSecretValue(inner) || (k === undefined && flagBefore && !inner.startsWith('-')));
+        flagBefore = k === undefined && SECRET_FLAG_RE.test(inner);
+        if (!secret) {
+          if (/^[a-z][a-z0-9+.-]*:\/\//i.test(inner)) {
+            const u = scrubUrl(inner);
+            if (u !== inner) return `${key ?? ''}${eq ?? ''}"${u}"`;
+          }
+          return whole;
+        }
+        return `${key ?? ''}${eq ?? ''}""`;
+      });
+    })
+    .join('\n');
+}
+
+/** Values in config.toml that look like secrets and are kept (for --keep-secrets warnings). */
+export function findSecretLikeTomlKeys(text: string): string[] {
+  try {
+    return stripSecretsJson(parseToml(text) as Record<string, unknown>, CODEX_SECRET_ROOTS).stripped;
+  } catch {
+    return [];
+  }
 }

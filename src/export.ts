@@ -22,6 +22,7 @@ import {
   findSecretLikeTomlKeys,
   sanitizeClaudeJson,
   stripMcpSecretsJson,
+  stripSecretsJson,
   stripMcpSecretsToml,
   shouldSkip,
 } from './rules.js';
@@ -146,14 +147,16 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
             const isMcpFile = f.rel.endsWith('.mcp.json');
             const p = parsed as Record<string, unknown>;
             const wrapped = isMcpFile && !('mcpServers' in p) ? { mcpServers: p } : parsed;
-            const r = stripMcpSecretsJson(wrapped);
+            const r = stripSecretsJson(wrapped, ['mcpServers', 'env']);
             if (r.stripped.length) {
               const value = wrapped === parsed ? r.value : (r.value as Record<string, unknown>).mcpServers;
               await writeFile(staged, JSON.stringify(value, null, 2));
               stripped.push(...r.stripped.map((p) => `~/.claude/${f.rel} ${p}`));
             }
           }
-          const secrets = findSecretLikeKeys(opts.keepSecrets ? parsed : JSON.parse(await fsp.readFile(staged, 'utf8')));
+          const isMcp = f.rel.endsWith('.mcp.json') && !('mcpServers' in (parsed as Record<string, unknown>));
+          const now = opts.keepSecrets ? parsed : JSON.parse(await fsp.readFile(staged, 'utf8'));
+          const secrets = findSecretLikeKeys(isMcp ? { mcpServers: now } : now, ['mcpServers', 'env']);
           if (secrets.length) warnings.push(`~/.claude/${f.rel} contains secret-looking values that were kept: ${secrets.join(', ')}`);
         } catch {
           /* not JSON, or not copied */
@@ -189,9 +192,10 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
             text = r.text;
             await writeFile(path.join(stage, 'codex', 'config.toml'), text);
             stripped.push(...r.stripped.map((p) => `~/.codex/config.toml ${p}`));
+            if (r.rebuilt) warnings.push('~/.codex/config.toml was rewritten to remove secrets, so its comments were not kept.');
           }
         }
-        const secrets = findSecretLikeTomlKeys(text).filter((k) => !stripped.some((s) => s.endsWith(k)));
+        const secrets = findSecretLikeTomlKeys(text);
         if (secrets.length) warnings.push(`~/.codex/config.toml contains secret-looking values that were kept: ${secrets.join(', ')}`);
       }
       manifest.codex = { included: true, fileCount: w.files.length, projects };
@@ -221,9 +225,11 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     const bytesTotal = list.reduce((a, f) => a + f.size, 0);
     let bytesDone = 0;
     await fsp.mkdir(path.dirname(outAbs), { recursive: true });
+    // Start from a new file so it is owner-only from the first byte (mode applies on create).
+    await fsp.rm(outAbs, { force: true });
     pack = new tar.Pack({ gzip: true, portable: true });
     wroteOut = true;
-    written = pipeline(pack as unknown as NodeJS.ReadableStream, fs.createWriteStream(outAbs), ...(signal ? [{ signal }] : []));
+    written = pipeline(pack as unknown as NodeJS.ReadableStream, fs.createWriteStream(outAbs, { mode: 0o600 }), ...(signal ? [{ signal }] : []));
     written.catch(() => {}); // awaited below; avoid an unhandled rejection while packing
     progress({ phase: 'pack', done: 0, total: list.length, bytesDone, bytesTotal });
     for (const [i, f] of list.entries()) {

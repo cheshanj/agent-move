@@ -13,7 +13,15 @@ import { restoreBackup } from './restore.js';
 import type { Locations } from './locations.js';
 import { FORMAT_VERSION, type Manifest } from './manifest.js';
 import { PathRewriter, currentStyle, type Mapping } from './rewrite.js';
-import { encodeClaudeProjectDir, isMachineLocalClaudeKey, isSqliteFile, windowsNameProblem } from './rules.js';
+import {
+  CLAUDE_EXCLUDE_TOP,
+  CODEX_EXCLUDE_TOP,
+  encodeClaudeProjectDir,
+  isMachineLocalClaudeKey,
+  isSqliteFile,
+  shouldSkip,
+  windowsNameProblem,
+} from './rules.js';
 import { throttle, type ProgressFn } from './progress.js';
 
 export interface ImportOptions {
@@ -74,6 +82,7 @@ export async function unpack(
   opts: { onProgress?: ProgressFn; signal?: AbortSignal; /** Where to unpack; defaults to the OS temp folder. */ parentDir?: string } = {},
 ): Promise<{ dir: string; manifest: Manifest }> {
   const progress = throttle(opts.onProgress);
+  const onWindows = currentStyle() === 'win32';
   const parent = opts.parentDir ?? os.tmpdir();
   // mkdir returns the first folder it created, so a failed unpack can remove only what it made.
   const createdParent = await fsp.mkdir(parent, { recursive: true });
@@ -94,7 +103,14 @@ export async function unpack(
       fs.createReadStream(bundle),
       counter,
       // Bundles can hold highly compressible files (empty DB pages), so lift tar's bomb guard.
-      tar.x({ cwd: dir, strict: true, maxDecompressionRatio: 1e9, onReadEntry: () => void entries++ }),
+      tar.x({
+        cwd: dir,
+        strict: true,
+        maxDecompressionRatio: 1e9,
+        onReadEntry: () => void entries++,
+        // Names Windows can't create are left out here (and reported by planImport), not mangled.
+        filter: (p) => !(onWindows && windowsNameProblem(p)),
+      }),
       ...(opts.signal ? [{ signal: opts.signal }] : []),
     );
     let manifest: Manifest;
@@ -106,10 +122,12 @@ export async function unpack(
     if (manifest.tool !== 'agent-move') throw new Error('Not an agent-move bundle (manifest.json missing or wrong).');
     if (manifest.format > FORMAT_VERSION)
       throw new Error(`Bundle format ${manifest.format} is newer than this agent-move supports. Update agent-move.`);
-    if (manifest.files) {
+    if (!manifest.files) throw new Error('This bundle has no file list to check it against. Export it again with this version of agent-move.');
+    {
       const bad: string[] = [];
       for (const f of manifest.files) {
         opts.signal?.throwIfAborted();
+        if (onWindows && windowsNameProblem(f.path)) continue;
         const abs = path.join(dir, ...f.path.split('/'));
         try {
           const st = await fsp.stat(abs);
@@ -200,6 +218,14 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     const plan = await planImport(manifest, loc, opts);
     return { plan, backupDir: null, filesWritten: 0, warnings: [], backedUp: [] };
   }
+  // Check what can be checked before the long unpack.
+  if (!opts.allowRunning) {
+    const running = await findRunningAgents();
+    if (running.length) throw new AgentsRunningError(running);
+  }
+  await sweepStaleUnpacks(loc.home);
+  // The unpacked files are at least as large as the compressed bundle.
+  await requireFreeSpace(loc.home, (await fsp.stat(bundle)).size, 'unpack the bundle');
   // Unpack next to the destination (same drive), so files can be moved into place instead of copied.
   const { dir, manifest } = await unpack(bundle, { onProgress: opts.onProgress, signal, parentDir: loc.home });
   const warnings: string[] = [];
@@ -210,13 +236,11 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     const plan = await planImport(manifest, loc, opts);
     if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings, backedUp: [] };
 
-    if (!opts.allowRunning) {
-      const running = await findRunningAgents();
-      if (running.length) throw new AgentsRunningError(running);
-    }
     signal?.throwIfAborted();
 
     const rw = new PathRewriter(plan.mappings, currentStyle());
+    // The backup is a full copy of what is there now; make sure it fits before touching anything.
+    if (opts.backup) await requireFreeSpace(loc.home, plan.estimate.backupBytes, 'back up your current files');
     if (opts.backup) {
       progress({ phase: 'backup', done: 0, total: 1 });
       backupDir = await backupTargets(loc, plan);
@@ -248,6 +272,11 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
           warnings.push(`Skipped ${bundleRoot}/${f.rel}: it could not be read completely on the old computer.`);
           continue;
         }
+        // Never write login files or other excluded content, even if a bundle carries them.
+        if (shouldSkip(f.rel, tool === 'claude' ? CLAUDE_EXCLUDE_TOP : CODEX_EXCLUDE_TOP, false)) {
+          warnings.push(`Skipped ${bundleRoot}/${f.rel}: agent-move never imports this kind of file.`);
+          continue;
+        }
         const rel = mapRel(f.rel);
         if (rel === null) continue;
         const w = await writeTransformed(f.abs, path.join(destRoot, ...rel.split('/')), rw, true);
@@ -273,6 +302,12 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     if (plan.targets.claudeJson) {
       const incoming = JSON.parse(await fsp.readFile(path.join(dir, 'claude', 'claude.json'), 'utf8')) as Record<string, unknown>;
       const rewritten = rw.rewriteJson(incoming, true) as Record<string, unknown>;
+      // Claude Code on Windows keys projects as "C:/Users/x/app"; keep that form whatever the source was.
+      if (currentStyle() === 'win32' && rewritten.projects && typeof rewritten.projects === 'object') {
+        rewritten.projects = Object.fromEntries(
+          Object.entries(rewritten.projects as Record<string, unknown>).map(([k, v]) => [/^[A-Za-z]:[\\/]/.test(k) ? k.replace(/\\/g, '/') : k, v]),
+        );
+      }
       let existing: Record<string, unknown> = {};
       if (await exists(loc.claudeJson)) {
         try {
@@ -297,9 +332,11 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     return { plan, backupDir, filesWritten, warnings, backedUp };
   } catch (e) {
     // A failed or cancelled import must not leave a half-written profile behind.
+    // Free the unpacked copy first: the failure may be a full disk.
+    await removeQuietly(dir);
     if (writing && backupDir) {
       try {
-        const r = await restoreBackup(backupDir);
+        const r = await restoreBackup(backupDir, { move: true });
         log(`Import stopped; restored the previous files (the partial import is kept in ${r.setAsideDir}).`);
       } catch (re) {
         throw new Error(
@@ -310,13 +347,54 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     }
     throw e;
   } finally {
-    await fsp.rm(dir, { recursive: true, force: true });
+    // Best effort: a file held by antivirus must not turn a finished import into a failure.
+    await removeQuietly(dir);
   }
+}
+
+async function removeQuietly(p: string): Promise<void> {
+  await fsp.rm(p, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
+}
+
+/** Remove unpack folders left by an import that was killed (older than 5 minutes). */
+async function sweepStaleUnpacks(home: string): Promise<void> {
+  for (const name of await fsp.readdir(home).catch(() => [] as string[])) {
+    if (!name.startsWith('.agent-move-unpack-')) continue;
+    const p = path.join(home, name);
+    const st = await fsp.stat(p).catch(() => null);
+    if (st?.isDirectory() && Date.now() - st.mtimeMs > 5 * 60_000) await removeQuietly(p);
+  }
+}
+
+export class NotEnoughSpaceError extends Error {
+  constructor(
+    public readonly needed: number,
+    public readonly free: number,
+    what: string,
+  ) {
+    const gb = (n: number) => `${(n / 1e9).toFixed(1)} GB`;
+    super(`Not enough free disk space to ${what}: needs about ${gb(needed)}, ${gb(free)} free. Free up space and try again.`);
+    this.name = 'NotEnoughSpaceError';
+  }
+}
+
+/** Throw NotEnoughSpaceError if the drive holding `dir` has less than `bytes` (+5%, +200 MB) free. */
+async function requireFreeSpace(dir: string, bytes: number, what: string): Promise<void> {
+  if (!bytes || typeof fsp.statfs !== 'function') return;
+  let probe = path.resolve(dir);
+  while (!(await exists(probe)) && path.dirname(probe) !== probe) probe = path.dirname(probe);
+  const st = await fsp.statfs(probe).catch(() => null);
+  if (!st) return;
+  const free = Number(st.bavail) * Number(st.bsize);
+  const needed = Math.ceil(bytes * 1.05) + 200e6;
+  if (free < needed) throw new NotEnoughSpaceError(needed, free, what);
 }
 
 /** The new machine keeps its own login, ids and caches; everything else comes from the bundle. */
 export function mergeClaudeJson(existing: Record<string, unknown>, incoming: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = { ...existing, ...incoming };
+  // Login and machine ids never come from the bundle, even when this machine has none yet.
+  for (const k of Object.keys(incoming)) if (isMachineLocalClaudeKey(k)) delete out[k];
   for (const [k, v] of Object.entries(existing)) if (isMachineLocalClaudeKey(k)) out[k] = v;
   const ep = existing.projects as Record<string, unknown> | undefined;
   const ip = incoming.projects as Record<string, unknown> | undefined;
@@ -353,6 +431,9 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
   const place = consume ? moveFile : copyFile;
   const ext = path.extname(src).toLowerCase();
   if (isSqliteFile(name)) {
+    // A leftover -wal from this machine would be replayed over the imported database.
+    // (They are in the backup with the rest of the folder.)
+    for (const ext of ['-wal', '-shm', '-journal']) await fsp.rm(dest + ext, { force: true });
     await place(src, dest);
     if (rw.isEmpty) return;
     const r = await remapDbPaths(dest, rw);
@@ -447,6 +528,8 @@ export interface BackupInfo {
   createdAt: string;
   /** For each target: its path and whether it existed (and so was copied into the backup). */
   targets: { name: 'claude' | 'claude.json' | 'codex'; path: string; existed: boolean }[];
+  /** Set when the backup was moved back into place by a rollback; it can't be used again. */
+  usedAt?: string;
 }
 
 async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string> {

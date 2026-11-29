@@ -15,7 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detect } from '../detect.js';
 import { exportBundle } from '../export.js';
-import { AgentsRunningError, importBundle } from '../import.js';
+import { AgentsRunningError, NotEnoughSpaceError, importBundle } from '../import.js';
 import { findRunningAgents } from '../processes.js';
 import type { Locations } from '../locations.js';
 import type { ProgressEvent } from '../progress.js';
@@ -55,7 +55,7 @@ type Job = {
   finished: boolean;
   listeners: Set<http.ServerResponse>;
   abort: AbortController;
-  failure?: { message: string; name: string; running?: unknown };
+  failure?: { message: string; name: string; running?: unknown; needed?: number; free?: number };
 };
 
 const MIME: Record<string, string> = {
@@ -239,6 +239,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
           message: job.error,
           name: job.abort.signal.aborted ? 'AbortError' : err instanceof Error ? err.name : 'Error',
           ...(err instanceof AgentsRunningError ? { running: err.running } : {}),
+          ...(err instanceof NotEnoughSpaceError ? { needed: err.needed, free: err.free } : {}),
         };
         job.finished = true;
         send('failed', job.failure);

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import readline from 'node:readline';
+import { pipeline } from 'node:stream/promises';
 
 export interface Entry {
   rel: string; // '/'-separated, relative to root
@@ -67,27 +68,49 @@ export async function writeFile(dest: string, data: string): Promise<void> {
   await fsp.writeFile(dest, data);
 }
 
-/** Copy a JSON Lines file, transforming each parsed line. Unparseable lines are copied as-is. */
+/**
+ * Copy a JSON Lines file, transforming each parsed line. Unparseable lines are copied as-is.
+ * Writes to a temporary file and renames it, and any read or write error (locked file,
+ * disk full) rejects the promise so the caller can roll back.
+ */
 export async function transformJsonl(src: string, dest: string, fn: (v: unknown) => unknown): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  const input = fs.createReadStream(src, { encoding: 'utf8' });
-  const output = fs.createWriteStream(dest, { encoding: 'utf8' });
-  const rl = readline.createInterface({ input, crlfDelay: Infinity });
-  for await (const line of rl) {
-    let outLine = line;
-    if (line.trim()) {
-      try {
-        outLine = JSON.stringify(fn(JSON.parse(line)));
-      } catch {
-        outLine = line;
-      }
+  const tx = (raw: string): string => {
+    const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+    if (!line.trim()) return line;
+    try {
+      return JSON.stringify(fn(JSON.parse(line)));
+    } catch {
+      return line;
     }
-    if (!output.write(outLine + '\n')) await new Promise<void>((r) => output.once('drain', () => r()));
+  };
+  const tmp = `${dest}.agent-move-tmp`;
+  try {
+    await pipeline(
+      fs.createReadStream(src, { encoding: 'utf8' }),
+      async function* (source: AsyncIterable<string>) {
+        let carry: string[] = [];
+        for await (const chunk of source) {
+          const parts = chunk.split('\n');
+          const out: string[] = [];
+          for (let i = 0; i < parts.length - 1; i++) {
+            carry.push(parts[i]!);
+            out.push(tx(carry.join('')) + '\n');
+            carry = [];
+          }
+          carry.push(parts[parts.length - 1]!);
+          if (out.length) yield out.join('');
+        }
+        const last = carry.join('');
+        if (last) yield tx(last) + '\n';
+      },
+      fs.createWriteStream(tmp, { encoding: 'utf8' }),
+    );
+    await fsp.rename(tmp, dest);
+  } catch (e) {
+    await fsp.rm(tmp, { force: true }).catch(() => {});
+    throw e;
   }
-  await new Promise<void>((resolve, reject) => {
-    output.on('error', reject);
-    output.end(() => resolve());
-  });
 }
 
 /** Return the first `cwd` field found in the first lines of a JSONL file. */

@@ -43,6 +43,8 @@ function follow(jobId, onProgress) {
       const err = new Error(d.message);
       err.name = d.name || 'Error';
       err.running = d.running;
+      err.needed = d.needed;
+      err.free = d.free;
       reject(err);
     });
     es.onerror = () => { if (es.readyState === EventSource.CLOSED) reject(new Error('Lost contact with agent-move.')); };
@@ -221,7 +223,7 @@ const views = {
         ${box('c-claude', e.claude, c.found, 'Claude Code', 'Settings, CLAUDE.md, skills, agents, hooks, MCP servers, project memory', `${plural(c.fileCount, 'file')} · ${plural(c.projectCount, 'project')}`)}
         ${box('c-codex', e.codex, x.found, 'Codex', 'config.toml, AGENTS.md, prompts, trusted projects', `${plural(x.fileCount, 'file')} · ${plural(x.projectCount, 'project')}`)}
         ${box('c-history', e.history, c.historyFileCount + x.historyFileCount > 0, 'Chat history', 'Past conversations and sessions, so you can resume them', mb(c.historyBytes + x.historyBytes))}
-        ${box('c-secrets', e.keepSecrets, true, 'Saved keys in MCP servers', 'API keys and tokens in MCP server settings. Off: they are blanked and you re-enter them on the new computer.', '')}
+        ${box('c-secrets', e.keepSecrets, true, 'Saved API keys and tokens', 'Keys and tokens in MCP servers, settings and model providers. Off: they are blanked and you re-enter them on the new computer.', '')}
       </div>
       <div class="sizebar" role="img" aria-label="File size about ${mb(bytes)}">
         <div class="label">File size · about ${mb(bytes)}</div>
@@ -233,7 +235,7 @@ const views = {
           <li>${ic('settings')}Settings and MCP servers</li><li>${ic('skills')}Skills, agents and hooks</li><li>${ic('memory')}CLAUDE.md, AGENTS.md, memory</li>
           <li>${ic('chat')}Chat history${e.history ? '' : ' <span class="muted">(off)</span>'}</li></ul></div>
         <div class="stay"><span class="label">Stays on this computer</span><ul>
-          <li>${ic('key')}Login tokens</li>${e.keepSecrets ? '' : `<li>${ic('key')}Saved keys in MCP servers</li>`}<li>${ic('cache')}Caches and logs</li><li>${ic('laptop')}Per-machine state</li></ul></div>
+          <li>${ic('key')}Login tokens</li>${e.keepSecrets ? '' : `<li>${ic('key')}Saved API keys and tokens</li>`}<li>${ic('cache')}Caches and logs</li><li>${ic('laptop')}Per-machine state</li></ul></div>
       </div>
       <div class="field stack"><label class="label" for="out">Save to</label>
         <div class="path">${ic('folder')}<input id="out" value="${esc(tilde(e.out))}" spellcheck="false" autocomplete="off"></div>
@@ -389,12 +391,12 @@ function status(r) {
 function secretsNote(list, where) {
   if (!list?.length) return '';
   const head = {
-    export: `${plural(list.length, 'saved key was', 'saved keys were')} blanked, not copied.`,
-    review: `${plural(list.length, 'saved key was', 'saved keys were')} left out of this file.`,
-    done: `Re-enter ${plural(list.length, 'saved key')} on this computer.`,
+    export: `${plural(list.length, 'API key or token was', 'API keys or tokens were')} blanked, not copied.`,
+    review: `${plural(list.length, 'API key or token was', 'API keys or tokens were')} left out of this file.`,
+    done: `Re-enter ${plural(list.length, 'API key or token', 'API keys or tokens')} on this computer.`,
   }[where];
   const tail = {
-    export: `You'll re-enter ${list.length === 1 ? 'it' : 'them'} on the new computer. To copy ${list.length === 1 ? 'it' : 'them'} instead, go back and tick Saved keys in MCP servers.`,
+    export: `You'll re-enter ${list.length === 1 ? 'it' : 'them'} on the new computer. To copy ${list.length === 1 ? 'it' : 'them'} instead, go back and tick Saved API keys and tokens.`,
     review: 'If this computer already has a value for one, it is kept. Otherwise you re-enter it after importing.',
     done: 'They were left out of the file on purpose. Ones this computer already had were kept.',
   }[where];
@@ -556,6 +558,7 @@ async function doImport(allowRunning = false) {
     S.info = null;
     if (err.name === 'AbortError') S.info = 'The import was cancelled. Your files are as they were before.';
     else if (err.name === 'AgentsRunningError') S.imp.running = err.running;
+    else if (err.name === 'NotEnoughSpaceError') S.error = `This drive is too full. The import needs about ${mb(err.needed)} and ${mb(err.free)} is free. Free up some space, then press Import again. Nothing was changed.`;
     else S.error = err.message;
     render();
   }

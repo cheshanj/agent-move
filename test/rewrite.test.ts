@@ -88,7 +88,7 @@ test('sanitizeClaudeJson drops account and caches, keeps projects', () => {
 
 test('finds secret-looking TOML keys', () => {
   const hits = findSecretLikeTomlKeys('[mcp_servers.x]\nenv = { GITHUB_TOKEN = "abc", MODE = "x" }\napi_key = "k"\n');
-  assert.deepEqual(hits.sort(), ['mcp_servers.x.GITHUB_TOKEN', 'mcp_servers.x.api_key']);
+  assert.deepEqual(hits.sort(), ['mcp_servers.x.api_key', 'mcp_servers.x.env.GITHUB_TOKEN']);
 });
 
 test('embedded mode rewrites every path when the command itself starts with one', () => {
