@@ -4,14 +4,13 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { exportBundle } from './export.js';
-import { importBundle, planImport, unpack, type ImportPlan } from './import.js';
+import { importBundle, planImport, readManifest, type ImportPlan } from './import.js';
 import { resolveLocations, type LocationOverrides } from './locations.js';
 import { parseMapping, type Mapping } from './rewrite.js';
 import { VERSION } from './version.js';
 import { listBackups, restoreBackup } from './restore.js';
 import { AgentsRunningError } from './import.js';
 import { selfTest } from './selftest.js';
-import fsp from 'node:fs/promises';
 
 const HELP = `agent-move ${VERSION}
 Move Claude Code and Codex CLI setup to a new computer. Login tokens are never included.
@@ -114,6 +113,7 @@ async function main(argv: string[]): Promise<number> {
         history: !values['no-history'],
         keepSecrets: values['keep-secrets'],
         log,
+        signal: cancelOnCtrlC(),
       });
       const m = res.manifest;
       console.log(`\nWrote ${res.out}`);
@@ -124,7 +124,7 @@ async function main(argv: string[]): Promise<number> {
       for (const w of m.warnings) console.log(`  Warning:     ${w}`);
       for (const e of m.errors ?? []) console.log(`  Not read:    ${e.path} (${e.message})`);
       if (m.strippedSecrets?.length) {
-        console.log(`  Secrets:     ${m.strippedSecrets.length} MCP API key(s) were left out. Re-enter them on the new computer:`);
+        console.log(`  Secrets:     ${m.strippedSecrets.length} API key(s) or token(s) were left out. Re-enter them on the new computer:`);
         for (const p of m.strippedSecrets) console.log(`                 ${p}`);
       }
       console.log('\nCopy this file to the new computer and run: npx agent-move import <file>');
@@ -137,8 +137,7 @@ async function main(argv: string[]): Promise<number> {
     }
     case 'inspect': {
       if (!file) throw new Error('Usage: agent-move inspect FILE');
-      const { dir, manifest } = await unpack(file);
-      await fsp.rm(dir, { recursive: true, force: true });
+      const manifest = await readManifest(file);
       const plan = await planImport(manifest, loc, { maps: [], claude: true, codex: true });
       printPlan(plan, false);
       return 0;
@@ -165,7 +164,7 @@ async function main(argv: string[]): Promise<number> {
       }
       let res;
       try {
-        res = await importBundle(file, loc, { ...opts, dryRun: false });
+        res = await importBundle(file, loc, { ...opts, dryRun: false, signal: cancelOnCtrlC() });
       } catch (e) {
         if (e instanceof AgentsRunningError) {
           for (const r of e.running) console.error(`  running: ${r.command} (pid ${r.pid})`);
@@ -177,7 +176,10 @@ async function main(argv: string[]): Promise<number> {
       for (const w of res.warnings) console.log(`Warning: ${w}`);
       if (res.backupDir && res.backedUp.length) console.log(`Previous files were backed up to ${res.backupDir}`);
       if (res.plan.manifest.strippedSecrets?.length)
-        console.log(`Re-enter ${res.plan.manifest.strippedSecrets.length} MCP API key(s) that were left out of the bundle (see the export summary).`);
+        console.log(`Re-enter ${res.plan.manifest.strippedSecrets.length} API key(s) or token(s) that were left out of the bundle (see the export summary).`);
+      const older = (await listBackups(loc)).filter((b) => b.dir !== res.backupDir);
+      if (older.length)
+        console.log(`Note: ${older.length} older backup(s) are in ${path.join(loc.home, '.agent-move-backups')}. Delete the ones you no longer need to free space.`);
       console.log('\nNext: sign in again on this computer.');
       if (res.plan.targets.claudeDir || res.plan.targets.claudeJson) console.log('  Claude Code: run `claude` and use /login');
       if (res.plan.targets.codexDir) console.log('  Codex:       run `codex login`');
@@ -248,3 +250,20 @@ main(process.argv.slice(2)).then(
     process.exit(1);
   },
 );
+
+/**
+ * Ctrl+C stops the export or import cleanly: the partial bundle or unpacked files are
+ * removed and, once writing has started, the backup is put back. A second Ctrl+C quits.
+ */
+function cancelOnCtrlC(): AbortSignal {
+  const ac = new AbortController();
+  const onSignal = () => {
+    if (ac.signal.aborted) process.exit(130);
+    console.error('\nStopping... (press Ctrl+C again to quit immediately)');
+    ac.abort(new Error('Cancelled.'));
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
+  ac.signal.addEventListener('abort', () => process.once('SIGINT', onSignal));
+  return ac.signal;
+}

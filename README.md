@@ -30,12 +30,12 @@ Then sign in: run `claude` and use `/login`, and run `codex login`.
 | Tool        | Copied                                                                                             | Left out                                                                                     |
 |-------------|----------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
 | Claude Code | `~/.claude/` (settings, CLAUDE.md, skills, agents, commands, plugins, hooks, project memory and history, todos) and `~/.claude.json` (projects, MCP servers, preferences) | `.credentials.json`, the `oauthAccount`/API key/user id fields of `~/.claude.json`, caches (`statsig`, `cache`, `cached*`), shell snapshots, IDE locks, running-session registry, logs |
-| Codex       | `~/.codex/` (`config.toml`, `AGENTS.md`, prompts, `sessions/`, `history.jsonl`, `state_*.sqlite`) | `auth.json`, `auth.json.bak`, `.sandbox-secrets/`, `.sandbox*/`, `cache/`, `*-locks/`, `logs_*.sqlite`, `sandbox*.log`, `log/`, temp files |
+| Codex       | `~/.codex/` (`config.toml`, `AGENTS.md`, prompts, `sessions/`, `history.jsonl`, `state_*.sqlite`) | `auth.json`, `auth.json.bak`, `.credentials.json` (MCP OAuth tokens), `.sandbox-secrets/`, `.sandbox*/`, `cache/`, `*-locks/`, `logs_*.sqlite`, `sandbox*.log`, `log/`, temp files |
 | Everywhere  |                                                                                                    | `*.key`, `*.pem`, `.env*`, `*.lock`, `node_modules`, `.git` (outside `plugins/`), symlinks   |
 
 Codex's SQLite databases are copied as a consistent snapshot (Node.js 22.5+), even while Codex runs, and paths stored inside them (`threads.cwd`, `rollout_path`, project roots) are rewritten on import. Earlier `*.agentmove.tgz` bundles inside a config folder are never packed again.
 
-API keys and other secret-looking values in MCP server settings (`env`, headers, bearer tokens in `~/.claude.json`, `settings.json`, `.mcp.json` and Codex `config.toml`) are blanked by default and listed, so you can re-enter them; if the new computer already has a value for the same server, it is kept. Use `--keep-secrets` to carry them over.
+API keys and tokens are blanked by default and listed, so you can re-enter them. That covers MCP server settings in `~/.claude.json`, `settings.json`, `.mcp.json` and Codex `config.toml` (secret-looking `env` values and headers, values after flags such as `--api-key` in `args`, URL passwords and key-like query values, and anything that looks like a token), `env` tokens such as `ANTHROPIC_AUTH_TOKEN` in `settings.json`, and Codex `[model_providers.*]` bearer tokens. `${VAR}` placeholders are kept; if the new computer already has a value for the same server, it is kept. Use `--keep-secrets` to carry them over.
 
 Export streams files straight from your folders into the bundle; only small config files and database snapshots are staged in the temp folder, so it doesn't need a second full copy of your data.
 
@@ -62,7 +62,8 @@ The import preview lists every project and flags paths that don't exist on the n
 
 - Import refuses to run while Claude Code or Codex is open (they could overwrite or lock files). Close them first, or pass `--force`.
 - Every file in the bundle has a sha256 checksum; a damaged or truncated bundle is rejected before anything is written.
-- If an import fails or is cancelled partway, the backup is restored automatically.
+- Import checks free disk space before it unpacks and before it backs up, and refuses to start if Claude Code or Codex is running.
+- If an import fails or is cancelled partway (including with Ctrl+C), the backup is moved back into place automatically. Ctrl+C during export removes the partial bundle.
 - Files that can't be read during export are listed instead of silently dropped, and files whose names Windows can't create are skipped with a warning.
 - Existing files are backed up to `~/.agent-move-backups/<timestamp>/` before import
   (`--no-backup` to skip), and `agent-move undo` puts them back. Undo moves the current files into the backup folder rather than deleting them. Files on the new computer that are not in the bundle are left alone.

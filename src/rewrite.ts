@@ -70,6 +70,8 @@ export class PathRewriter {
       const next = s.charAt(m.from.length);
       if (next !== '' && next !== '/' && !(style === 'win32' && next === '\\')) continue;
       let rest = s.slice(m.from.length);
+      // Windows to Windows: "C:/Users/a/x" keeps its forward slashes (project keys, hook commands).
+      if (style === 'win32' && this.targetStyle === 'win32' && !s.includes('\\')) return (m.to + rest).replace(/\\/g, '/');
       rest = this.targetStyle === 'win32' ? rest.replace(/\//g, '\\') : rest.replace(/\\/g, '/');
       return m.to + rest;
     }
@@ -92,7 +94,7 @@ export class PathRewriter {
       const m = this.mappings.find((x) => normalizeForCompare(from, x.style) === x.norm);
       if (!m || (m.style === 'posix' && from !== m.from)) return whole;
       // URL-style Windows paths ("/C:/Users/x", "file:local:/C:/…") keep forward slashes.
-      if (m.style === 'win32' && lead === '/' && from.includes('/') && this.targetStyle === 'win32') {
+      if (m.style === 'win32' && from.includes('/') && !from.includes('\\') && this.targetStyle === 'win32') {
         return lead + m.to.replace(/\\/g, '/') + tail.replace(/\\/g, '/');
       }
       const t = this.targetStyle === 'win32' ? tail.replace(/\//g, '\\') : tail.replace(/\\/g, '/');
