@@ -67,16 +67,27 @@ export class PathRewriter {
       if (m.style !== style) continue;
       const ns = normalizeForCompare(s, style);
       if (!ns.startsWith(m.norm)) continue;
+      // A root prefix such as "D:\" or "/" already ends at a separator.
+      const fromIsRoot = /[\\/]$/.test(m.from);
       const next = s.charAt(m.from.length);
-      if (next !== '' && next !== '/' && !(style === 'win32' && next === '\\')) continue;
+      if (!fromIsRoot && next !== '' && next !== '/' && !(style === 'win32' && next === '\\')) continue;
       let rest = s.slice(m.from.length);
-      // Windows to Windows: "C:/Users/a/x" keeps its forward slashes (project keys, hook commands).
-      if (style === 'win32' && this.targetStyle === 'win32' && !s.includes('\\')) return (m.to + rest).replace(/\\/g, '/');
+      if (fromIsRoot && rest && !/[\\/]$/.test(m.to)) rest = '/' + rest;
+      if (style === 'win32' && this.targetStyle === 'win32') {
+        // Windows to Windows: keep the separator style the path was written with. Claude Code
+        // stores project keys as "C:/Users/..."; flipping them to backslashes loses their state.
+        const fwd = s.charAt(2) === '/' || (!s.includes('\\') && s.includes('/'));
+        if (fwd) return m.to.replace(/\\/g, '/') + rest.replace(/\\/g, '/');
+        return m.to + rest.replace(/\//g, '\\');
+      }
       rest = this.targetStyle === 'win32' ? rest.replace(/\//g, '\\') : rest.replace(/\\/g, '/');
       return m.to + rest;
     }
     return s;
   }
+
+  /** Paths that ended up as the same key after rewriting (e.g. "C:/x" and "c:/x"); their entries were merged. */
+  readonly collisions: string[] = [];
 
   /**
    * Rewrite mapped paths that appear inside a longer string, such as a hook
@@ -91,16 +102,25 @@ export class PathRewriter {
     let count = 0;
     const out = s.replace(re, (whole, lead: string, from: string, tail: string) => {
       count++;
-      const m = this.mappings.find((x) => normalizeForCompare(from, x.style) === x.norm);
-      if (!m || (m.style === 'posix' && from !== m.from)) return whole;
-      // URL-style Windows paths ("/C:/Users/x", "file:local:/C:/…") keep forward slashes.
-      if (m.style === 'win32' && from.includes('/') && !from.includes('\\') && this.targetStyle === 'win32') {
-        return lead + m.to.replace(/\\/g, '/') + tail.replace(/\\/g, '/');
+      const m = this.mappings.find((x) => {
+        const n = normalizeForCompare(from, x.style);
+        return n === x.norm || (/[\\/]$/.test(x.norm) && n + (x.style === 'win32' ? '\\' : '/') === x.norm);
+      });
+      if (!m || (m.style === 'posix' && from !== m.from && from + '/' !== m.from)) return whole;
+      if (m.from.length > 1 && /[\\/]$/.test(m.from) && !tail) return whole; // a bare "D:" is not a path
+      // Windows to Windows keeps the separator style the path was written with; this also
+      // covers URL-style paths ("/C:/Users/x", "file:local:/C:/…").
+      if (m.style === 'win32' && this.targetStyle === 'win32') {
+        const to = m.to.replace(/[\\/]$/, '');
+        // Only a path written entirely with '/' stays that way; mixed separators become native.
+        const fwd = !from.includes('\\') && !tail.includes('\\') && (from.includes('/') || tail.includes('/'));
+        return fwd ? lead + to.replace(/\\/g, '/') + tail.replace(/\\/g, '/') : lead + to + tail.replace(/\//g, '\\');
       }
       const t = this.targetStyle === 'win32' ? tail.replace(/\//g, '\\') : tail.replace(/\\/g, '/');
+      const to = m.to.length > 1 ? m.to.replace(/[\\/]$/, '') : m.to;
       // "/C:/x" moving to a POSIX machine becomes "/new/x", not "//new/x".
-      if (m.style === 'win32' && lead === '/' && this.targetStyle === 'posix') return m.to + t;
-      return lead + m.to + t;
+      if (m.style === 'win32' && lead === '/' && this.targetStyle === 'posix') return to + t;
+      return lead + to + t;
     });
     // One path at the very start and nothing else to rewrite: treat the whole string as
     // that path, so spaces in it ("/Users/a/My Files/x") keep separator conversion going.
@@ -111,11 +131,12 @@ export class PathRewriter {
   private _embedded?: RegExp;
   private embeddedRegex(): RegExp {
     if (this._embedded) return this._embedded;
-    const alts = this.mappings.map((m) =>
-      m.style === 'win32'
-        ? m.from.split(/[\\/]/).map(escapeRe).join('[\\\\/]')
-        : escapeRe(m.from),
-    );
+    // Root prefixes ("D:\", "/") are matched without their separator; the separator is part of the tail.
+    const alts = this.mappings
+      .map((m) => ({ f: m.from.length > 1 ? m.from.replace(/[\\/]$/, '') : m.from, style: m.style }))
+      .filter((x) => x.f !== '/')
+      .map((x) => (x.style === 'win32' ? x.f.split(/[\\/]/).map(escapeRe).join('[\\\\/]') : escapeRe(x.f)));
+    if (!alts.length) return (this._embedded = /(?!)/g);
     const flags = this.mappings.some((m) => m.style === 'win32') ? 'gi' : 'g';
     this._embedded = new RegExp(
       `(^|[\\s"'\`=:(,;\\[{/])(${alts.join('|')})((?:[\\\\/][^\\s"'\`),;:\\]}]*)?)(?=$|[\\s"'\`),;:\\]}])`,
@@ -130,7 +151,16 @@ export class PathRewriter {
     if (Array.isArray(value)) return value.map((v) => this.rewriteJson(v, embedded));
     if (value && typeof value === 'object') {
       const out: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(value)) out[embedded ? this.rewriteEmbedded(k) : this.rewrite(k)] = this.rewriteJson(v, embedded);
+      for (const [k, v] of Object.entries(value)) {
+        const nk = embedded ? this.rewriteEmbedded(k) : this.rewrite(k);
+        const nv = this.rewriteJson(v, embedded);
+        if (Object.prototype.hasOwnProperty.call(out, nk)) {
+          // Two keys became one (e.g. "C:/x" and "c:/x", or a key that already used the new path):
+          // merge instead of letting the last one silently win.
+          if (this.collisions.length < 100) this.collisions.push(nk);
+          out[nk] = mergeValues(out[nk], nv);
+        } else out[nk] = nv;
+      }
       return out;
     }
     return value;
@@ -142,9 +172,9 @@ export class PathRewriter {
    */
   rewriteToml(text: string): string {
     return text.replace(
-      /(#[^\n]*)|"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'/g,
-      (whole, comment: string | undefined, basic: string | undefined, literal: string | undefined) => {
-        if (comment !== undefined) return whole; // comments are left alone
+      /("""[\s\S]*?"""|'''[\s\S]*?''')|(#[^\n]*)|"((?:[^"\\\n]|\\.)*)"|'([^'\n]*)'/g,
+      (whole, multi: string | undefined, comment: string | undefined, basic: string | undefined, literal: string | undefined) => {
+        if (multi !== undefined || comment !== undefined) return whole; // multi-line strings and comments are left alone
         if (literal !== undefined) {
           const r = this.rewriteEmbedded(literal);
           return r === literal ? whole : r.includes("'") ? `"${escapeBasic(r)}"` : `'${r}'`;
@@ -162,9 +192,20 @@ function escapeRe(s: string): string {
 }
 
 function unescapeBasic(s: string): string {
-  return s.replace(/\\(["\\bfnrt])/g, (_, c: string) =>
-    ({ '"': '"', '\\': '\\', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t' })[c] ?? c,
-  );
+  return s.replace(/\\(?:u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8})|(["\\bfnrte]))/g, (_, u4?: string, u8?: string, c?: string) => {
+    if (u4 || u8) return String.fromCodePoint(parseInt((u4 ?? u8)!, 16));
+    return ({ '"': '"', '\\': '\\', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', e: '\u001b' } as Record<string, string>)[c!] ?? c!;
+  });
+}
+
+/** Merge two values that ended up under the same key: objects field by field (first one wins on conflict). */
+function mergeValues(a: unknown, b: unknown): unknown {
+  if (a && b && typeof a === 'object' && typeof b === 'object' && !Array.isArray(a) && !Array.isArray(b)) {
+    const out: Record<string, unknown> = { ...(b as Record<string, unknown>) };
+    for (const [k, v] of Object.entries(a as Record<string, unknown>)) out[k] = k in out ? mergeValues(v, out[k]) : v;
+    return out;
+  }
+  return a;
 }
 
 const TOML_ESCAPES: Record<string, string> = { '\b': '\\b', '\t': '\\t', '\n': '\\n', '\f': '\\f', '\r': '\\r' };

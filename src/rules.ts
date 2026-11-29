@@ -40,7 +40,8 @@ export const CODEX_EXCLUDE_TOP = new Set([
 const CODEX_EXCLUDE_TOP_PATTERN = /^(.*-locks|logs_\d+\.sqlite.*|sandbox.*\.log|\.codex-provisioning-.*\.guard)$/;
 
 /** File names that look like secrets anywhere in the tree: login files, keys, .env files. */
-const SECRET_FILE = /(^|\/)(\.env(\..*)?|[^/]*\.(key|pem|p12|pfx)|\.?credentials(\.[^/]*)?\.json|auth\.json(\.[^/]*)?)$/i;
+const SECRET_FILE =
+  /(^|\/)(\.env(\..*)?|[^/]*\.(key|pem|p12|pfx)|[^/]*credentials[^/]*\.json|creds\.json|auth\.json(\.[^/]*)?|[._]netrc|\.npmrc|\.pypirc|\.git-credentials|id_(rsa|dsa|ecdsa|ed25519))$/i;
 
 export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean): boolean {
   const parts = rel.split('/');
@@ -77,13 +78,61 @@ const CLAUDE_JSON_DROP = [
 ];
 
 const SECRET_KEY_RE =
-  /token|api[-_ ]?key|secret|passw(or)?d|credential|bearer|authori[sz]ation|private[-_ ]?key|access[-_ ]?key|(^|[-_])(key|pat|pwd|pass)$/i;
-/** Names that mention a secret but hold none: dates, counts, env var names, file paths. */
-const NOT_SECRET_RE = /(date|_at|count|env_?var|url|uri|path|file|enabled|type|expiry|expires|helper)$/i;
+  /token|api[-_ ]?key|secret|passw(or)?d|credential|bearer|authori[sz]ation|private[-_ ]?key|access[-_ ]?key|cookie|(^|[-_])(key|pat|pwd|pass)$/i;
+/**
+ * Names that mention a secret but hold none: dates, counts, env var names (Codex's env_key names the
+ * variable that holds the key), file paths.
+ */
+const NOT_SECRET_RE = /(date|_at|count|env_?var|env_?key|url|uri|path|file|enabled|type|expiry|expires|helper)$/i;
 /** camelCase timestamps such as tokenRefreshedAt (case-sensitive, so GH_PAT still counts). */
 const CAMEL_AT_RE = /[a-z]At$/;
-/** A value that only references an environment variable, e.g. "Bearer ${GITHUB_TOKEN}" or "$env:KEY". */
-export const isPlaceholder = (v: string) => /\$\{[^}]+\}|\$env:\w+|^\$[A-Z_][A-Z0-9_]*$|%[A-Z_][A-Z0-9_]*%/i.test(v);
+const PLACEHOLDER_RE = /\$\{[^}]+\}|\$env:\w+|\$[A-Z_][A-Z0-9_]*|%[A-Z_][A-Z0-9_]*%/gi;
+/**
+ * A value that only references an environment variable, e.g. "${GITHUB_TOKEN}", "Bearer ${GITHUB_TOKEN}",
+ * "$env:KEY" or "%KEY%". A real secret that merely contains such text ("sk-abc${x}def") is not one.
+ */
+export const isPlaceholder = (v: string): boolean => {
+  const rest = v.replace(PLACEHOLDER_RE, '');
+  return rest !== v && /^\s*((bearer|token|basic)\s*)?:?\s*$/i.test(rest);
+};
+
+/**
+ * Stricter key test used outside MCP/env blocks, where any config file may be scanned: the name must
+ * clearly hold a secret ("key" alone, "sort_key", "env_key" or "max_tokens" don't count), and keys that
+ * are file paths or package names (dependency lists) are ignored.
+ */
+const STRONG_SECRET_KEY_RE =
+  /token|api[-_ ]?key|secret|passw(or)?d|credential|bearer|authori[sz]ation|private[-_ ]?key|access[-_ ]?key|cookie|^([A-Z0-9_]*_(KEY|PAT)|PAT)$/;
+const STRONG_SECRET_KEY_I_RE = /token|api[-_ ]?key|secret|passw(or)?d|credential|bearer|authori[sz]ation|private[-_ ]?key|access[-_ ]?key|cookie/i;
+const NOT_STRONG_RE =
+  /(date|_at|count|env_?var|env_?key|url|uri|path|file|dir|enabled|type|expiry|expires|helper|tokens|usage|limit|budget|tokenizer|name|public[-_]?key(token)?)$/i;
+// Only real path separators or common source/doc extensions; "x.token" or "auth.key" still count as secrets.
+const PATHLIKE_KEY_RE = /[\\/]|\.(m?[jt]sx?|c?js|json|md|txt|ps1|sh|py|html?|css|ya?ml|toml|lock|map)$/i;
+export const NO_SECRET_PARENT_RE =
+  /^(dependencies|devDependencies|peerDependencies|optionalDependencies|bundledDependencies|overrides|resolutions|packages)$/;
+export const isStrongSecretKey = (k: string) =>
+  (STRONG_SECRET_KEY_I_RE.test(k) || STRONG_SECRET_KEY_RE.test(k)) && !NOT_STRONG_RE.test(k) && !CAMEL_AT_RE.test(k) && !PATHLIKE_KEY_RE.test(k);
+
+/** Parse JSON that may start with a UTF-8 byte-order mark (common after PowerShell 5 writes). */
+export function parseJsonLenient(text: string): unknown {
+  return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
+}
+
+/**
+ * Fallback for JSON that can't be parsed (comments, trailing commas): blank `"secretKey": "value"`
+ * pairs by text matching, so the file never travels with its keys intact.
+ */
+export function stripSecretsJsonText(text: string): { text: string; stripped: string[] } {
+  const stripped: string[] = [];
+  const out = text.replace(/"((?:[^"\\\n]|\\.)*)"(\s*:\s*)"((?:[^"\\\n]|\\.)*)"/g, (whole, key: string, sep: string, val: string) => {
+    if (val.length > 0 && (isSecretKey(key) || isStrongSecretKey(key)) && !isPlaceholder(val)) {
+      stripped.push(key);
+      return `"${key}"${sep}""`;
+    }
+    return whole;
+  });
+  return { text: out, stripped };
+}
 
 /** Well-known token prefixes (OpenAI, Anthropic, GitHub, GitLab, Slack, AWS, Google, npm, JWTs). */
 const TOKEN_PREFIX_RE = /^(Bearer\s+|Basic\s+|token\s+)?(sk-|sk_|rk_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-|AKIA|ASIA|AIza|ya29\.|npm_|eyJ[\w-]{8,}\.)/;
@@ -171,7 +220,8 @@ export function windowsNameProblem(rel: string): string | null {
 }
 
 /** Option names in MCP server `args` whose next value is a secret, e.g. --api-key sk-... */
-const SECRET_FLAG_RE = /^--?[\w-]*(key|token|secret|passw(or)?d|pat|auth|credential)[\w-]*$/i;
+// --token-file, --key-path, --auth-env and the like take a file or a variable name, not the secret.
+const SECRET_FLAG_RE = /^--?[\w-]*(key|token|secret|passw(or)?d|pat|auth|credential)(?![\w-]*(file|path|dir|env|var|url|mode|type))[\w-]*$/i;
 
 /**
  * Blank credentials in a parsed config so they don't travel. Only the subtrees named in
@@ -184,6 +234,8 @@ const SECRET_FLAG_RE = /^--?[\w-]*(key|token|secret|passw(or)?d|pat|auth|credent
 export function stripSecretsJson(
   value: unknown,
   roots: string[] = ['mcpServers'],
+  /** Also blank values whose key clearly names a secret anywhere in the file (isStrongSecretKey). */
+  opts: { everywhere?: boolean } = {},
 ): { value: unknown; stripped: string[] } {
   const stripped: string[] = [];
   const scrub = (v: string, key: string | null, here: string): string => {
@@ -211,7 +263,15 @@ export function stripSecretsJson(
   };
   const walk = (v: unknown, parts: string[], key: string | null, active: boolean): unknown => {
     const here = parts.join('.');
-    if (typeof v === 'string') return active ? scrub(v, key, here) : v;
+    if (typeof v === 'string') {
+      if (active) return scrub(v, key, here);
+      const parent = parts[parts.length - 2] ?? '';
+      if (opts.everywhere && key !== null && v && isStrongSecretKey(key) && !NO_SECRET_PARENT_RE.test(parent) && !isPlaceholder(v)) {
+        stripped.push(here);
+        return '';
+      }
+      return v;
+    }
     if (Array.isArray(v)) {
       let secretNext = false;
       return v.map((x, i) => {
