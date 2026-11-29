@@ -33,7 +33,9 @@ export async function selfTest(): Promise<void> {
     check(!(await fsp.access(path.join(newHome, '.claude', '.credentials.json')).then(() => true, () => false)), 'credentials left out');
     check(!(await fsp.access(path.join(newHome, '.codex', 'auth.json')).then(() => true, () => false)), 'auth.json left out');
     const cj = JSON.parse(await fsp.readFile(path.join(newHome, '.claude.json'), 'utf8')) as { projects: Record<string, unknown> };
-    check(Object.keys(cj.projects)[0] === path.join(newHome, 'code', 'app'), 'project path rewritten');
+    // Claude Code on Windows keys projects with forward slashes (C:/Users/...).
+    const want = path.join(newHome, 'code', 'app');
+    check(Object.keys(cj.projects)[0] === (process.platform === 'win32' ? want.replace(/\\/g, '/') : want), 'project path rewritten');
     const toml = await fsp.readFile(path.join(newHome, '.codex', 'config.toml'), 'utf8');
     check(toml.includes(JSON.stringify(path.join(newHome, 'code', 'app'))), 'Codex trust path rewritten');
   } finally {
