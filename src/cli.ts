@@ -17,6 +17,8 @@ const HELP = `agent-move ${VERSION}
 Move Claude Code and Codex CLI setup to a new computer. Login tokens are never included.
 
 Usage:
+  agent-move                Open the agent-move window in your browser
+  agent-move ui [--port N] [--no-open]
   agent-move export [-o FILE] [--no-claude] [--no-codex] [--no-history] [--keep-secrets]
   agent-move inspect FILE
   agent-move import FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
@@ -24,6 +26,7 @@ Usage:
   agent-move undo [BACKUP_DIR]
 
 Commands:
+  ui        Open the point-and-click app (the default with no command).
   export    Pack ~/.claude, ~/.claude.json and ~/.codex into one .tgz file.
   inspect   Show what a bundle contains.
   import    Unpack a bundle on this computer, rewriting project paths.
@@ -65,6 +68,8 @@ async function main(argv: string[]): Promise<number> {
       'no-codex': { type: 'boolean', default: false },
       'no-history': { type: 'boolean', default: false },
       'no-backup': { type: 'boolean', default: false },
+      'no-open': { type: 'boolean', default: false },
+      port: { type: 'string' },
       'keep-secrets': { type: 'boolean', default: false },
       map: { type: 'string', multiple: true, default: [] },
       'dry-run': { type: 'boolean', default: false },
@@ -89,9 +94,9 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
   const [cmd, file] = positionals;
-  if (values.help || !cmd) {
+  if (values.help) {
     console.log(HELP);
-    return cmd || values.help ? 0 : 1;
+    return 0;
   }
 
   const overrides: LocationOverrides = {
@@ -102,7 +107,25 @@ async function main(argv: string[]): Promise<number> {
   const loc = resolveLocations(overrides);
   const log = (m: string) => console.error(m);
 
-  switch (cmd) {
+  switch (cmd ?? 'ui') {
+    case 'ui': {
+      const { startUi } = await import('./ui/server.js');
+      const port = values.port ? Number(values.port) : undefined;
+      if (port !== undefined && !(Number.isInteger(port) && port >= 0 && port < 65536)) throw new Error(`Invalid --port "${values.port}".`);
+      const ui = await startUi({ loc, port, open: !values['no-open'], log: (m) => console.error(m) });
+      console.log(`agent-move is open in your browser.\nIf it didn't open, go to: ${ui.url}\n\nPress Ctrl+C to stop. It also stops on its own a minute after you close the window.`);
+      // Closing cancels a running export/import and waits for its cleanup or rollback.
+      // A second Ctrl+C quits at once.
+      const stop = () => {
+        console.error('Stopping... (a running import is rolled back first; press Ctrl+C again to quit at once)');
+        process.once('SIGINT', () => process.exit(130));
+        void ui.close();
+      };
+      process.once('SIGINT', stop);
+      process.once('SIGTERM', stop);
+      await ui.done;
+      return 0;
+    }
     case 'export': {
       const out =
         values.out ??

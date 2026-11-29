@@ -1,0 +1,545 @@
+/**
+ * Local web app for agent-move. `agent-move` (no command) or `agent-move ui` starts this server on
+ * 127.0.0.1, opens the browser, and drives the same engine the CLI uses.
+ *
+ * Safety: the server only listens on loopback, checks the Host header (DNS rebinding), and every API
+ * call must carry the per-run token that is only in the URL we open.
+ */
+import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { detect } from '../detect.js';
+import { exportBundle } from '../export.js';
+import { AgentsRunningError, NotEnoughSpaceError, importBundle } from '../import.js';
+import { findRunningAgents } from '../processes.js';
+import type { Locations } from '../locations.js';
+import type { ProgressEvent } from '../progress.js';
+import { listBackups, restoreBackup } from '../restore.js';
+import type { Mapping } from '../rewrite.js';
+import { VERSION } from '../version.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+/** Static files live in <package>/ui; this file compiles to <package>/dist/src/ui/server.js. */
+const STATIC_DIR = path.resolve(here, '..', '..', '..', 'ui');
+const BUNDLE_EXT = '.agentmove.tgz';
+
+export interface UiOptions {
+  loc: Locations;
+  port?: number;
+  /** Open the browser (default true). */
+  open?: boolean;
+  /** Stop on its own once the page has been closed for this long. 0 keeps running. Default 60 s. */
+  idleExitMs?: number;
+  log?: (msg: string) => void;
+}
+
+export interface UiServer {
+  url: string;
+  token: string;
+  port: number;
+  close(): Promise<void>;
+  /** Resolves when the server stops (closed, or the page went away). */
+  done: Promise<void>;
+}
+
+type Job = {
+  id: string;
+  events: ProgressEvent[];
+  result?: unknown;
+  error?: string;
+  finished: boolean;
+  listeners: Set<http.ServerResponse>;
+  abort: AbortController;
+  /** Settles once the job has finished, including any rollback after a cancel. */
+  promise?: Promise<void>;
+  failure?: { message: string; name: string; running?: unknown; needed?: number; free?: number };
+};
+
+const MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.woff2': 'font/woff2',
+};
+
+export function defaultBundleName(d = new Date()): string {
+  return `agent-move-${os.hostname().replace(/[^A-Za-z0-9_-]/g, '')}-${d.toISOString().slice(0, 10)}${BUNDLE_EXT}`;
+}
+
+/** `name.agentmove.tgz`, or `name-2.agentmove.tgz` and so on if that is taken. Never overwrites. */
+export async function uniquePath(p: string): Promise<string> {
+  const base = p.endsWith(BUNDLE_EXT) ? p.slice(0, -BUNDLE_EXT.length) : p;
+  const ext = p.endsWith(BUNDLE_EXT) ? BUNDLE_EXT : '';
+  for (let i = 1; ; i++) {
+    const candidate = i === 1 ? p : `${base}-${i}${ext}`;
+    try {
+      await fsp.access(candidate);
+    } catch {
+      return candidate;
+    }
+  }
+}
+
+/** Free bytes on the drive that holds `p` (or its nearest existing parent). Null if unknown. */
+export async function freeBytes(p: string): Promise<number | null> {
+  const statfs = (fsp as unknown as { statfs?: (p: string) => Promise<{ bavail: number; bsize: number }> }).statfs;
+  if (!statfs) return null;
+  let dir = p;
+  for (;;) {
+    try {
+      const s = await statfs(dir);
+      return Number(s.bavail) * Number(s.bsize);
+    } catch {
+      const up = path.dirname(dir);
+      if (up === dir) return null;
+      dir = up;
+    }
+  }
+}
+
+async function findBundles(dirs: string[]): Promise<{ path: string; size: number; mtime: string }[]> {
+  const out: { path: string; size: number; mtime: string }[] = [];
+  for (const dir of new Set(dirs)) {
+    let names: string[] = [];
+    try {
+      names = await fsp.readdir(dir);
+    } catch {
+      continue;
+    }
+    for (const n of names) {
+      if (!n.endsWith(BUNDLE_EXT)) continue;
+      try {
+        const st = await fsp.stat(path.join(dir, n));
+        if (st.isFile()) out.push({ path: path.join(dir, n), size: st.size, mtime: st.mtime.toISOString() });
+      } catch {
+        /* gone */
+      }
+    }
+  }
+  return out.sort((a, b) => b.mtime.localeCompare(a.mtime)).slice(0, 5);
+}
+
+function expandHome(p: string, home: string): string {
+  return p === '~' || p.startsWith('~/') || p.startsWith('~\\') ? path.join(home, p.slice(1)) : p;
+}
+
+export function openInBrowser(url: string): void {
+  const [cmd, args] =
+    process.platform === 'darwin'
+      ? ['open', [url]]
+      : process.platform === 'win32'
+        ? ['cmd', ['/c', 'start', '""', url.replace(/&/g, '^&')]]
+        : ['xdg-open', [url]];
+  try {
+    spawn(cmd, args as string[], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+  } catch {
+    /* the URL is printed too */
+  }
+}
+
+function reveal(p: string): void {
+  const [cmd, args] =
+    process.platform === 'darwin'
+      ? ['open', ['-R', p]]
+      : process.platform === 'win32'
+        ? ['explorer', [`/select,${p}`]]
+        : ['xdg-open', [path.dirname(p)]];
+  try {
+    spawn(cmd, args as string[], { stdio: 'ignore', detached: true }).on('error', () => {}).unref();
+  } catch {
+    /* ignore */
+  }
+}
+
+class HttpError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += (c as Buffer).length;
+    if (size > 1_000_000) throw new HttpError(413, 'Request too large.');
+    chunks.push(c as Buffer);
+  }
+  if (!size) return {};
+  try {
+    const v = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    return v && typeof v === 'object' ? (v as Record<string, unknown>) : {};
+  } catch {
+    throw new HttpError(400, 'Request body is not JSON.');
+  }
+}
+
+const str = (v: unknown, name: string): string => {
+  if (typeof v !== 'string' || !v.trim()) throw new HttpError(400, `Missing ${name}.`);
+  return v.trim();
+};
+const bool = (v: unknown, dflt: boolean) => (typeof v === 'boolean' ? v : dflt);
+
+export async function startUi(opts: UiOptions): Promise<UiServer> {
+  const { loc } = opts;
+  const log = opts.log ?? (() => {});
+  const token = crypto.randomBytes(18).toString('base64url');
+  const jobs = new Map<string, Job>();
+  const uploads = new Set<string>();
+  const uploadDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-ui-'));
+  let busy = false;
+  let port = 0;
+
+  // Presence: the page keeps one event stream open. When none has been open for idleExitMs, stop.
+  const idleExitMs = opts.idleExitMs ?? 60_000;
+  const presence = new Set<http.ServerResponse>();
+  let idleTimer: NodeJS.Timeout | undefined;
+  let resolveDone!: () => void;
+  const done = new Promise<void>((r) => (resolveDone = r));
+  const armIdle = () => {
+    clearTimeout(idleTimer);
+    if (idleExitMs > 0 && presence.size === 0 && !busy)
+      idleTimer = setTimeout(() => {
+        log('The agent-move window was closed. Stopping.');
+        void close();
+      }, idleExitMs);
+  };
+
+  const downloads = path.join(loc.home, 'Downloads');
+  const defaultOutDir = fs.existsSync(downloads) ? downloads : loc.home;
+
+  function startJob(run: (onProgress: (e: ProgressEvent) => void, signal: AbortSignal) => Promise<unknown>): string {
+    if (busy) throw new HttpError(409, 'Another export or import is still running.');
+    busy = true;
+    const job: Job = { id: crypto.randomBytes(8).toString('hex'), events: [], finished: false, listeners: new Set(), abort: new AbortController() };
+    jobs.set(job.id, job);
+    const send = (type: string, data: unknown) => {
+      for (const l of job.listeners) l.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    job.promise = run((e) => {
+      job.events.push(e);
+      if (job.events.length > 50) job.events.splice(0, job.events.length - 50);
+      send('progress', e);
+    }, job.abort.signal).then(
+      (result) => {
+        job.result = result;
+        job.finished = true;
+        send('done', result);
+      },
+      (err: unknown) => {
+        job.error = err instanceof Error ? err.message : String(err);
+        job.failure = {
+          message: job.error,
+          name: job.abort.signal.aborted ? 'AbortError' : err instanceof Error ? err.name : 'Error',
+          ...(err instanceof AgentsRunningError ? { running: err.running } : {}),
+          ...(err instanceof NotEnoughSpaceError ? { needed: err.needed, free: err.free } : {}),
+        };
+        job.finished = true;
+        send('failed', job.failure);
+      },
+    ).finally(() => {
+      busy = false;
+      for (const l of job.listeners) l.end();
+      job.listeners.clear();
+      armIdle();
+    });
+    return job.id;
+  }
+
+  function bundlePath(v: unknown): string {
+    const p = path.resolve(expandHome(str(v, 'file'), loc.home));
+    if (!uploads.has(p) && !p.endsWith(BUNDLE_EXT) && !p.endsWith('.tgz'))
+      throw new HttpError(400, `That isn't an agent-move file. It should end in ${BUNDLE_EXT}.`);
+    return p;
+  }
+
+  function parseMaps(v: unknown): Mapping[] {
+    if (!Array.isArray(v)) return [];
+    return v
+      .filter((m): m is { from: string; to: string } => !!m && typeof m.from === 'string' && typeof m.to === 'string')
+      .filter((m) => m.from.trim() && m.to.trim())
+      .map((m) => ({ from: m.from.trim(), to: path.resolve(expandHome(m.to.trim(), loc.home)) }));
+  }
+
+  const api: Record<string, (body: Record<string, unknown>) => Promise<unknown>> = {
+    'GET /api/state': async () => ({
+      version: VERSION,
+      platform: process.platform,
+      sep: path.sep,
+      home: loc.home,
+      locations: loc,
+      detect: await detect(loc),
+      defaultOut: await uniquePath(path.join(defaultOutDir, defaultBundleName())),
+      freeBytes: await freeBytes(defaultOutDir),
+      bundles: await findBundles([downloads, process.cwd(), loc.home, path.join(loc.home, 'Desktop')]),
+      backups: (await listBackups(loc)).slice(0, 5),
+      running: await findRunningAgents(),
+    }),
+
+    'POST /api/export': async (b) => {
+      let out = path.resolve(expandHome(str(b.out, 'save location'), loc.home));
+      // A folder (e.g. a USB drive root) gets the usual file name inside it.
+      if ((await fsp.stat(out).catch(() => null))?.isDirectory()) out = path.join(out, defaultBundleName());
+      if (!out.endsWith(BUNDLE_EXT)) out += BUNDLE_EXT;
+      out = await uniquePath(out);
+      const claude = bool(b.claude, true);
+      const codex = bool(b.codex, true);
+      if (!claude && !codex) throw new HttpError(400, 'Pick Claude Code, Codex or both.');
+      const history = bool(b.history, true);
+      const keepSecrets = bool(b.keepSecrets, false);
+      return {
+        out,
+        job: startJob(async (onProgress, signal) => {
+          await fsp.mkdir(path.dirname(out), { recursive: true });
+          const res = await exportBundle(loc, { out, claude, codex, history, keepSecrets, onProgress, signal, log });
+          const st = await fsp.stat(res.out);
+          return { out: res.out, bytes: st.size, manifest: res.manifest, skipped: res.skipped };
+        }),
+      };
+    },
+
+    /** Read a bundle and work out where everything would go. Writes nothing. */
+    'POST /api/plan': async (b) => {
+      const file = bundlePath(b.file);
+      const res = await importBundle(file, loc, {
+        maps: parseMaps(b.maps),
+        dryRun: true,
+        backup: true,
+        claude: bool(b.claude, true),
+        codex: bool(b.codex, true),
+      });
+      const st = await fsp.stat(file);
+      return { file, bytes: st.size, plan: res.plan, freeBytes: await freeBytes(loc.home), running: await findRunningAgents() };
+    },
+
+    'POST /api/import': async (b) => {
+      const file = bundlePath(b.file);
+      const maps = parseMaps(b.maps);
+      const claude = bool(b.claude, true);
+      const codex = bool(b.codex, true);
+      const allowRunning = bool(b.allowRunning, false);
+      return {
+        job: startJob(async (onProgress, signal) => {
+          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, allowRunning, onProgress, signal, log });
+          return { backupDir: res.backupDir, backedUp: res.backedUp, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings };
+        }),
+      };
+    },
+
+    'POST /api/exists': async (b) => {
+      const p = path.resolve(expandHome(str(b.path, 'path'), loc.home));
+      try {
+        return { path: p, exists: (await fsp.stat(p)).isDirectory() };
+      } catch {
+        return { path: p, exists: false };
+      }
+    },
+
+    'POST /api/undo': async (b) => {
+      if (busy) throw new HttpError(409, 'An export or import is still running. Wait for it to finish, or cancel it, then undo.');
+      const dir = path.resolve(str(b.dir, 'backup'));
+      const known = (await listBackups(loc)).some((e) => path.resolve(e.dir) === dir);
+      if (!known) throw new HttpError(400, 'That backup is not in ~/.agent-move-backups.');
+      if (!bool(b.allowRunning, false)) {
+        const running = await findRunningAgents();
+        if (running.length) throw new HttpError(409, 'Close Claude Code and Codex before undoing, so none of their files are in use.');
+      }
+      busy = true;
+      try {
+        return await restoreBackup(dir);
+      } finally {
+        busy = false;
+        armIdle();
+      }
+    },
+
+    'POST /api/reveal': async (b) => {
+      reveal(path.resolve(str(b.path, 'path')));
+      return { ok: true };
+    },
+
+    'POST /api/delete-bundle': async (b) => {
+      const p = bundlePath(b.file);
+      if (!p.endsWith(BUNDLE_EXT) && !uploads.has(p)) throw new HttpError(400, 'Only agent-move files can be deleted here.');
+      await fsp.rm(p, { force: true });
+      return { deleted: p };
+    },
+
+    'POST /api/quit': async () => {
+      // Quitting mid-import would leave a half-written profile; cancel first (which rolls back).
+      if (busy) throw new HttpError(409, 'An export or import is still running. Cancel it first, then quit.');
+      setTimeout(() => void close(), 50);
+      return { ok: true };
+    },
+  };
+
+  async function handleUpload(req: http.IncomingMessage, url: URL): Promise<unknown> {
+    const name = path.basename(url.searchParams.get('name') || 'bundle.tgz').replace(/[^\w.-]/g, '_');
+    const dest = path.join(uploadDir, `${crypto.randomBytes(4).toString('hex')}-${name}`);
+    // Stop before an upload fills the drive (bundles with history can be many GB).
+    const free = await freeBytes(uploadDir);
+    const limit = free === null ? Infinity : free - 512 * 1024 * 1024;
+    const declared = Number(req.headers['content-length'] ?? 0);
+    if (declared > limit) throw new HttpError(413, `Not enough free space for this file (${Math.round(Math.max(free ?? 0, 0) / 1048576)} MB free). Pick it from its folder instead of uploading.`);
+    let received = 0;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ws = fs.createWriteStream(dest);
+        req.on('data', (c: Buffer) => {
+          received += c.length;
+          if (received > limit) {
+            req.unpipe(ws);
+            ws.destroy();
+            reject(new HttpError(413, 'Not enough free space for this file. Pick it from its folder instead of uploading.'));
+          }
+        });
+        req.pipe(ws);
+        ws.on('finish', resolve);
+        ws.on('error', reject);
+        req.on('error', reject);
+        req.on('aborted', () => reject(new HttpError(400, 'The upload was interrupted.')));
+      });
+    } catch (e) {
+      await fsp.rm(dest, { force: true }).catch(() => {});
+      throw e;
+    }
+    uploads.add(dest);
+    return { file: dest, name };
+  }
+
+  function sendJson(res: http.ServerResponse, status: number, data: unknown) {
+    res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(JSON.stringify(data));
+  }
+
+  async function serveStatic(res: http.ServerResponse, pathname: string) {
+    const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.slice(1));
+    const file = path.resolve(STATIC_DIR, rel);
+    if (!file.startsWith(STATIC_DIR + path.sep)) return sendJson(res, 404, { error: 'Not found.' });
+    try {
+      const data = await fsp.readFile(file);
+      res.writeHead(200, {
+        'content-type': MIME[path.extname(file)] ?? 'application/octet-stream',
+        'cache-control': 'no-store',
+        'x-content-type-options': 'nosniff',
+        ...(file.endsWith('.html')
+          ? {
+              'content-security-policy':
+                "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'",
+              'referrer-policy': 'no-referrer',
+            }
+          : {}),
+      });
+      res.end(data);
+    } catch {
+      sendJson(res, 404, { error: 'Not found.' });
+    }
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const host = req.headers.host ?? '';
+      if (host !== `127.0.0.1:${port}` && host !== `localhost:${port}`) {
+        res.writeHead(421).end();
+        return;
+      }
+      const url = new URL(req.url ?? '/', `http://${host}`);
+      if (!url.pathname.startsWith('/api/')) {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' });
+        return serveStatic(res, url.pathname);
+      }
+      const given = req.headers['x-agent-move-token'] ?? url.searchParams.get('t');
+      if (given !== token) return sendJson(res, 403, { error: 'This page was opened by an older agent-move run. Run agent-move again.' });
+
+      if (req.method === 'GET' && url.pathname === '/api/presence') {
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+        res.write(': hi\n\n');
+        presence.add(res);
+        clearTimeout(idleTimer);
+        const ping = setInterval(() => res.write(': ping\n\n'), 15_000);
+        req.on('close', () => {
+          clearInterval(ping);
+          presence.delete(res);
+          armIdle();
+        });
+        return;
+      }
+      const jm = /^\/api\/jobs\/([0-9a-f]+)$/.exec(url.pathname);
+      if (req.method === 'GET' && jm) {
+        const job = jobs.get(jm[1]!);
+        if (!job) return sendJson(res, 404, { error: 'No such job.' });
+        res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive' });
+        const last = job.events[job.events.length - 1];
+        if (last) res.write(`event: progress\ndata: ${JSON.stringify(last)}\n\n`);
+        if (job.finished) {
+          res.write(job.error ? `event: failed\ndata: ${JSON.stringify(job.failure)}\n\n` : `event: done\ndata: ${JSON.stringify(job.result)}\n\n`);
+          res.end();
+          return;
+        }
+        job.listeners.add(res);
+        req.on('close', () => job.listeners.delete(res));
+        return;
+      }
+      const cm = /^\/api\/jobs\/([0-9a-f]+)\/cancel$/.exec(url.pathname);
+      if (req.method === 'POST' && cm) {
+        const job = jobs.get(cm[1]!);
+        if (!job) return sendJson(res, 404, { error: 'No such job.' });
+        if (!job.finished) job.abort.abort();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/upload') return sendJson(res, 200, await handleUpload(req, url));
+
+      const handler = api[`${req.method} ${url.pathname}`];
+      if (!handler) return sendJson(res, 404, { error: 'Not found.' });
+      const body = req.method === 'POST' ? await readJson(req) : {};
+      sendJson(res, 200, await handler(body));
+    } catch (err) {
+      const status = err instanceof HttpError ? err.status : 500;
+      sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    const tryListen = (p: number, fallback: boolean) => {
+      server.once('error', (e: NodeJS.ErrnoException) => {
+        if (fallback && e.code === 'EADDRINUSE') tryListen(0, false);
+        else reject(e);
+      });
+      server.listen(p, '127.0.0.1', () => resolve());
+    };
+    tryListen(opts.port ?? 4317, opts.port === undefined);
+  });
+  port = (server.address() as { port: number }).port;
+  const url = `http://127.0.0.1:${port}/#t=${token}`;
+
+  let closed = false;
+  async function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(idleTimer);
+    // A running import is cancelled and allowed to roll back (and an export to remove its partial
+    // file) before the process can exit; otherwise a half-written profile would be left behind.
+    const running = [...jobs.values()].filter((j) => !j.finished);
+    for (const j of running) j.abort.abort();
+    await Promise.all(running.map((j) => j.promise?.catch(() => {})));
+    for (const r of presence) r.end();
+    for (const j of jobs.values()) for (const l of j.listeners) l.end();
+    server.closeAllConnections?.();
+    await new Promise<void>((r) => server.close(() => r()));
+    await fsp.rm(uploadDir, { recursive: true, force: true });
+    resolveDone();
+  }
+
+  if (opts.open !== false) openInBrowser(url);
+  // If the browser never connects (e.g. no browser on this machine), keep running: the URL is printed.
+  return { url, token, port, close, done };
+}

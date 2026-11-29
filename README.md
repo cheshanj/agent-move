@@ -9,6 +9,19 @@ Works on macOS, Linux and Windows (Node.js 18.17+), including moves between them
 
 ## Quick start
 
+The easiest way is the app. Run this on both computers, starting with the old one:
+
+```sh
+npx github:cheshanj/agent-move
+```
+
+A window opens in your browser. Pick "Move from this computer" on the old one and
+"Move to this computer" on the new one, then follow the steps. The app runs only on
+your computer (`127.0.0.1`), needs no internet after it starts, and stops a minute
+after you close the window. Use `agent-move ui --no-open` to print the link instead.
+
+### From the terminal
+
 On the **old** computer:
 
 ```sh

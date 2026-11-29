@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-move</title>
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<div class="app">
+  <aside class="rail">
+    <div class="brand">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><rect x="1.5" y="4.5" width="9" height="9" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M10.5 9h6m-2.5-2.5L16.5 9 14 11.5" fill="none" style="stroke:var(--accent)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      agent-move
+    </div>
+    <ol class="steps" id="steps"></ol>
+    <div class="theme-slot"></div>
+    <div class="railfoot"><span id="version"></span><span>Login tokens never leave this computer.</span></div>
+  </aside>
+  <main class="main"><div class="screen" id="screen" aria-live="polite"><p class="loading">Looking at this computer…</p></div></main>
+</div>
+</body>
+</html>

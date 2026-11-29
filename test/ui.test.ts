@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { resolveLocations } from '../src/index.js';
+import { startUi, uniquePath } from '../src/ui/server.js';
+
+async function write(p: string, data: string) {
+  await fs.mkdir(path.dirname(p), { recursive: true });
+  await fs.writeFile(p, data);
+}
+
+/** Wait for a job's server-sent events stream to finish; returns the final event. */
+async function waitJob(base: string, token: string, id: string): Promise<{ type: string; data: any; progress: number }> {
+  const res = await fetch(`${base}/api/jobs/${id}?t=${token}`);
+  const text = await res.text();
+  const events = text
+    .split('\n\n')
+    .filter((b) => b.startsWith('event:'))
+    .map((b) => {
+      const [ev, data] = b.split('\n');
+      return { type: ev!.slice(7), data: JSON.parse(data!.slice(6)) };
+    });
+  const last = events[events.length - 1]!;
+  return { ...last, progress: events.filter((e) => e.type === 'progress').length };
+}
+
+test('uniquePath never returns an existing file', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-ui-'));
+  try {
+    const p = path.join(root, 'x.agentmove.tgz');
+    assert.equal(await uniquePath(p), p);
+    await write(p, '');
+    assert.equal(await uniquePath(p), path.join(root, 'x-2.agentmove.tgz'));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('local app: token and host checks, then export, plan, import and undo over HTTP', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-ui-'));
+  const oldHome = path.join(root, 'old');
+  const newHome = path.join(root, 'new');
+  const proj = path.join(oldHome, 'code', 'shop');
+  await fs.mkdir(proj, { recursive: true });
+  await write(path.join(oldHome, '.claude', 'CLAUDE.md'), 'rules');
+  await write(path.join(oldHome, '.claude', '.credentials.json'), 'SECRET');
+  await write(path.join(oldHome, '.claude.json'), JSON.stringify({ projects: { [proj]: {} } }));
+  await write(path.join(oldHome, '.codex', 'config.toml'), `[projects."${proj.replace(/\\/g, '\\\\')}"]\ntrust_level = "trusted"\n`);
+  await write(path.join(newHome, '.claude', 'CLAUDE.md'), 'old rules on new machine');
+
+  const a = await startUi({ loc: resolveLocations({ home: oldHome }, {}), port: 0, open: false, idleExitMs: 0 });
+  const b = await startUi({ loc: resolveLocations({ home: newHome }, {}), port: 0, open: false, idleExitMs: 0 });
+  try {
+    const baseA = `http://127.0.0.1:${a.port}`;
+    const baseB = `http://127.0.0.1:${b.port}`;
+    const post = (base: string, tok: string, p: string, body: unknown) =>
+      fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent-move-token': tok }, body: JSON.stringify(body) });
+
+    // Static page loads without a token; the API does not.
+    assert.equal((await fetch(baseA + '/')).status, 200);
+    assert.equal((await fetch(baseA + '/app.js')).status, 200);
+    assert.equal((await fetch(baseA + '/fonts/ibm-plex-sans-400.woff2')).status, 200);
+    assert.equal((await fetch(baseA + '/../package.json')).status, 404);
+    assert.equal((await fetch(baseA + '/api/state')).status, 403);
+    assert.equal((await fetch(baseA + '/api/state', { headers: { 'x-agent-move-token': b.token } })).status, 403);
+
+    const state = await (await fetch(baseA + '/api/state', { headers: { 'x-agent-move-token': a.token } })).json();
+    assert.equal(state.detect.claude.found, true);
+    assert.equal(state.detect.codex.projectCount, 1);
+
+    // Export into a folder: gets the default name inside it; a second export does not overwrite.
+    const outDir = path.join(root, 'usb');
+    await fs.mkdir(outDir);
+    const e1 = await (await post(baseA, a.token, '/api/export', { out: outDir, claude: true, codex: true, history: true })).json();
+    assert.ok(e1.out.startsWith(outDir + path.sep) && e1.out.endsWith('.agentmove.tgz'), e1.out);
+    const done1 = await waitJob(baseA, a.token, e1.job);
+    assert.equal(done1.type, 'done', JSON.stringify(done1.data));
+    assert.ok(done1.progress > 0);
+    assert.ok(done1.data.skipped.some((s: string) => s.includes('.credentials.json')));
+    const e2 = await (await post(baseA, a.token, '/api/export', { out: e1.out, claude: true, codex: false, history: false })).json();
+    assert.notEqual(e2.out, e1.out);
+    assert.equal((await waitJob(baseA, a.token, e2.job)).type, 'done');
+
+    // Plan on the new computer, with one project pointed somewhere else.
+    const elsewhere = path.join(newHome, 'work', 'shop');
+    await fs.mkdir(elsewhere, { recursive: true });
+    const plan = await (await post(baseB, b.token, '/api/plan', { file: e1.out, maps: [{ from: proj, to: elsewhere }] })).json();
+    assert.ok(plan.plan.projects.length >= 1);
+    assert.ok(plan.plan.projects.every((p: any) => p.to === elsewhere && p.existsOnThisMachine));
+
+    // Not a bundle: a clear error.
+    const bad = await post(baseB, b.token, '/api/plan', { file: path.join(root, 'nope.txt') });
+    assert.equal(bad.status, 400);
+
+    // Import, then undo.
+    const imp = await (await post(baseB, b.token, '/api/import', { file: e1.out, maps: [{ from: proj, to: elsewhere }], allowRunning: true })).json();
+    const impDone = await waitJob(baseB, b.token, imp.job);
+    assert.equal(impDone.type, 'done', JSON.stringify(impDone.data));
+    assert.equal(await fs.readFile(path.join(newHome, '.claude', 'CLAUDE.md'), 'utf8'), 'rules');
+    const undo = await post(baseB, b.token, '/api/undo', { dir: impDone.data.backupDir, allowRunning: true });
+    assert.equal(undo.status, 200);
+    assert.equal(await fs.readFile(path.join(newHome, '.claude', 'CLAUDE.md'), 'utf8'), 'old rules on new machine');
+    assert.equal((await post(baseB, b.token, '/api/undo', { dir: root })).status, 400);
+
+    // Cancel: a big export stopped right away leaves no file behind.
+    for (let i = 0; i < 400; i++) await write(path.join(oldHome, '.claude', 'projects', '-big', `s${i}.jsonl`), 'x'.repeat(20_000) + '\n');
+    const big = path.join(root, 'big.agentmove.tgz');
+    const e3 = await (await post(baseA, a.token, '/api/export', { out: big, claude: true, codex: true, history: true })).json();
+    assert.equal((await post(baseA, a.token, `/api/jobs/${e3.job}/cancel`, {})).status, 200);
+    const cancelled = await waitJob(baseA, a.token, e3.job);
+    if (cancelled.type === 'failed') {
+      assert.equal(cancelled.data.name, 'AbortError');
+      await assert.rejects(fs.access(big));
+    }
+
+    // Wrong Host header (DNS rebinding) is refused.
+    const http = await import('node:http');
+    const status = await new Promise<number>((resolve) => {
+      http.get({ host: '127.0.0.1', port: a.port, path: '/', headers: { host: 'evil.example:80' } }, (r) => {
+        r.resume();
+        resolve(r.statusCode ?? 0);
+      });
+    });
+    assert.equal(status, 421);
+  } finally {
+    await a.close();
+    await b.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
