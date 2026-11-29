@@ -138,11 +138,16 @@ export function stripSecretsJsonText(text: string): { text: string; stripped: st
 const TOKEN_PREFIX_RE = /^(Bearer\s+|Basic\s+|token\s+)?(sk-|sk_|rk_|pk_live_|ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|glpat-|xox[abposr]-|AKIA|ASIA|AIza|ya29\.|npm_|eyJ[\w-]{8,}\.)/;
 const UUID_RE = /^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}?$/i;
 
+const IDENTIFIER_KEY_RE =
+  /(^|[-_])(id|ids|guid|uuid|name|env|environment|region|tenant|host|domain|version|org|organization|project|workspace|account|model|sha|hash|commit)$|[a-z](Id|Ids|Name|Environment|Region|Tenant|Host|Domain|Version|Org|Project|Workspace|Account|Model|Sha|Hash|Commit)$/i;
+
 /** A value that looks like a credential on its own, whatever its key is called. */
-export function looksLikeSecretValue(v: string): boolean {
+export function looksLikeSecretValue(v: string, key?: string | null): boolean {
   const t = v.trim();
   if (!t || isPlaceholder(t) || UUID_RE.test(t)) return false;
   if (TOKEN_PREFIX_RE.test(t)) return true;
+  // Keys named like identifiers (CANVAS_ENVIRONMENT_ID, tenant, region) hold long ids, not secrets.
+  if (key && IDENTIFIER_KEY_RE.test(key)) return false;
   // Long random-looking strings: letters and digits, no path separators or spaces.
   return t.length >= 32 && /^[A-Za-z0-9_\-+=.]+$/.test(t) && /\d/.test(t) && /[A-Za-z]/.test(t) && !/^\d+(\.\d+)*$/.test(t);
 }
@@ -249,7 +254,7 @@ export function stripSecretsJson(
       if (r !== v) stripped.push(here);
       return r;
     }
-    if (looksLikeSecretValue(v)) {
+    if (looksLikeSecretValue(v, key)) {
       stripped.push(here);
       return '';
     }
@@ -380,7 +385,7 @@ function stripTomlLines(text: string): string {
         const secret =
           inner.length > 0 &&
           !isPlaceholder(inner) &&
-          ((k !== undefined && isSecretKey(k)) || looksLikeSecretValue(inner) || (k === undefined && flagBefore && !inner.startsWith('-')));
+          ((k !== undefined && isSecretKey(k)) || looksLikeSecretValue(inner, k) || (k === undefined && flagBefore && !inner.startsWith('-')));
         flagBefore = k === undefined && SECRET_FLAG_RE.test(inner);
         if (!secret) {
           if (/^[a-z][a-z0-9+.-]*:\/\//i.test(inner)) {
