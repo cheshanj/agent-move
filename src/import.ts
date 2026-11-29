@@ -18,7 +18,10 @@ import {
   CODEX_EXCLUDE_TOP,
   encodeClaudeProjectDir,
   isMachineLocalClaudeKey,
+  isSecretKey,
   isSqliteFile,
+  isStrongSecretKey,
+  parseJsonLenient,
   shouldSkip,
   windowsNameProblem,
 } from './rules.js';
@@ -109,7 +112,11 @@ export async function unpack(
         maxDecompressionRatio: 1e9,
         onReadEntry: () => void entries++,
         // Names Windows can't create are left out here (and reported by planImport), not mangled.
-        filter: (p) => !(onWindows && windowsNameProblem(p)),
+        // Only plain files and folders: no links, devices or other entry types from a crafted bundle.
+        filter: (p, e) => {
+          const t = (e as tar.ReadEntry).type;
+          return (t === 'File' || t === 'OldFile' || t === 'ContiguousFile' || t === 'Directory') && !(onWindows && windowsNameProblem(p));
+        },
       }),
       ...(opts.signal ? [{ signal: opts.signal }] : []),
     );
@@ -279,6 +286,8 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
         }
         const rel = mapRel(f.rel);
         if (rel === null) continue;
+        // Database sidecars (-wal/-shm) are moved together with their database, before it.
+        if (!(await exists(f.abs))) continue;
         const w = await writeTransformed(f.abs, path.join(destRoot, ...rel.split('/')), rw, true);
         if (w) warnings.push(`${tool === 'claude' ? '~/.claude' : '~/.codex'}/${rel}: ${w}`);
         filesWritten++;
@@ -301,17 +310,36 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     }
     if (plan.targets.claudeJson) {
       const incoming = JSON.parse(await fsp.readFile(path.join(dir, 'claude', 'claude.json'), 'utf8')) as Record<string, unknown>;
+      const before = rw.collisions.length;
       const rewritten = rw.rewriteJson(incoming, true) as Record<string, unknown>;
+      const merged = new Set(rw.collisions.slice(before));
       // Claude Code on Windows keys projects as "C:/Users/x/app"; keep that form whatever the source was.
+      // Keys that differ only by separator or drive-letter case are the same folder: merge them.
       if (currentStyle() === 'win32' && rewritten.projects && typeof rewritten.projects === 'object') {
-        rewritten.projects = Object.fromEntries(
-          Object.entries(rewritten.projects as Record<string, unknown>).map(([k, v]) => [/^[A-Za-z]:[\\/]/.test(k) ? k.replace(/\\/g, '/') : k, v]),
-        );
+        const projects: Record<string, unknown> = {};
+        const byNorm = new Map<string, string>();
+        for (const [k, v] of Object.entries(rewritten.projects as Record<string, unknown>)) {
+          const key = /^[A-Za-z]:[\\/]/.test(k) ? k.replace(/\\/g, '/') : k;
+          const norm = /^[A-Za-z]:\//.test(key) ? key.toLowerCase() : key;
+          const prev = byNorm.get(norm);
+          if (prev === undefined) {
+            byNorm.set(norm, key);
+            projects[key] = v;
+          } else {
+            merged.add(prev);
+            projects[prev] = mergeEntries(projects[prev], v);
+          }
+        }
+        rewritten.projects = projects;
       }
+      if (merged.size)
+        warnings.push(
+          `~/.claude.json: ${merged.size} project(s) were listed under paths that differ only in case or slashes; their settings were merged: ${[...merged].slice(0, 5).join(', ')}${merged.size > 5 ? ', ...' : ''}`,
+        );
       let existing: Record<string, unknown> = {};
       if (await exists(loc.claudeJson)) {
         try {
-          existing = JSON.parse(await fsp.readFile(loc.claudeJson, 'utf8')) as Record<string, unknown>;
+          existing = parseJsonLenient(await fsp.readFile(loc.claudeJson, 'utf8')) as Record<string, unknown>;
         } catch {
           existing = {};
         }
@@ -391,29 +419,95 @@ async function requireFreeSpace(dir: string, bytes: number, what: string): Promi
 }
 
 /** The new machine keeps its own login, ids and caches; everything else comes from the bundle. */
-export function mergeClaudeJson(existing: Record<string, unknown>, incoming: Record<string, unknown>): Record<string, unknown> {
+export function mergeClaudeJson(existing: Record<string, unknown>, rawIncoming: Record<string, unknown>): Record<string, unknown> {
+  // Keys blanked at export keep the value this computer already has, anywhere in the file.
+  const incoming = fillBlanks(rawIncoming, existing) as Record<string, unknown>;
   const out: Record<string, unknown> = { ...existing, ...incoming };
   // Login and machine ids never come from the bundle, even when this machine has none yet.
   for (const k of Object.keys(incoming)) if (isMachineLocalClaudeKey(k)) delete out[k];
   for (const [k, v] of Object.entries(existing)) if (isMachineLocalClaudeKey(k)) out[k] = v;
   const ep = existing.projects as Record<string, unknown> | undefined;
   const ip = incoming.projects as Record<string, unknown> | undefined;
-  if (ep || ip) out.projects = { ...(ep ?? {}), ...(ip ?? {}) };
+  if (ep || ip) {
+    // Per project: the bundle's settings win, but anything only this computer has (allowed tools,
+    // project MCP servers) is kept rather than replaced wholesale.
+    const projects: Record<string, unknown> = { ...(ep ?? {}) };
+    for (const [k, v] of Object.entries(ip ?? {})) projects[k] = isPlainObject(projects[k]) && isPlainObject(v) ? { ...projects[k], ...v } : v;
+    out.projects = projects;
+  }
   const em = existing.mcpServers as Record<string, unknown> | undefined;
   const im = incoming.mcpServers as Record<string, unknown> | undefined;
-  if (em || im) out.mcpServers = { ...(em ?? {}), ...(fillBlanks(im ?? {}, em ?? {}) as Record<string, unknown>) };
+  if (em || im) out.mcpServers = { ...(em ?? {}), ...(im ?? {}) };
   return out;
 }
 
-/** Secrets blanked at export ("") take this machine's existing value, if it has one. */
-function fillBlanks(incoming: unknown, existing: unknown): unknown {
-  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
-    return incoming === '' && typeof existing === 'string' && existing ? existing : incoming;
-  }
-  const ex = existing && typeof existing === 'object' ? (existing as Record<string, unknown>) : {};
-  const out: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(incoming)) out[k] = fillBlanks(v, ex[k]);
+const isPlainObject = (v: unknown): v is Record<string, unknown> => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** Merge two entries that turned out to be the same project: field by field, the first one wins on conflict. */
+function mergeEntries(a: unknown, b: unknown): unknown {
+  if (!isPlainObject(a) || !isPlainObject(b)) return a;
+  const out: Record<string, unknown> = { ...b };
+  for (const [k, v] of Object.entries(a)) out[k] = k in out ? mergeEntries(v, out[k]) : v;
   return out;
+}
+
+/**
+ * Secrets blanked at export ("" under a secret-looking key) take this computer's existing value,
+ * if it has one, so an import never replaces a working key with an empty one.
+ */
+export function fillBlanks(incoming: unknown, existing: unknown): unknown {
+  if (Array.isArray(incoming)) {
+    // args: ["--api-key", ""] keeps the existing value at the same position.
+    if (!Array.isArray(existing) || existing.length !== incoming.length) return incoming;
+    return incoming.map((v, i) => (v === '' && typeof existing[i] === 'string' && existing[i] && i > 0 && incoming[i - 1] === existing[i - 1] ? existing[i] : fillBlanks(v, existing[i])));
+  }
+  if (!isPlainObject(incoming)) return incoming;
+  const ex = isPlainObject(existing) ? existing : {};
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(incoming)) {
+    const e = ex[k];
+    if (v === '' && typeof e === 'string' && e && (isSecretKey(k) || isStrongSecretKey(k))) out[k] = e;
+    else out[k] = fillBlanks(v, e);
+  }
+  return out;
+}
+
+/** The TOML version of fillBlanks: `KEY = ""` takes the value the same key has in the existing file. */
+export function fillBlanksToml(incoming: string, existing: string): string {
+  const KV = /([A-Za-z0-9_\-]+|"[^"\n]+")(\s*=\s*)("(?:[^"\\\n]|\\.)*"|'[^'\n]*')/g;
+  const scan = (text: string, fn: (section: string, line: string) => string) => {
+    let section = '';
+    return text
+      .split('\n')
+      .map((line) => {
+        const sec = /^\s*\[+\s*([^\]]+?)\s*\]+/.exec(line);
+        if (sec) {
+          section = sec[1]!.replace(/["'\s]/g, '');
+          return line;
+        }
+        return /^\s*#/.test(line) ? line : fn(section, line);
+      })
+      .join('\n');
+  };
+  const known = new Map<string, string>();
+  scan(existing, (section, line) => {
+    for (const m of line.matchAll(KV)) if (m[3]!.length > 2) known.set(`${section}\u0000${m[1]!.replace(/"/g, '')}`, m[3]!);
+    return line;
+  });
+  if (!known.size) return incoming;
+  const out = scan(incoming, (section, line) =>
+    line.replace(KV, (whole, key: string, eq: string, val: string) => {
+      const k = key.replace(/"/g, '');
+      const e = known.get(`${section}\u0000${k}`);
+      return val.length === 2 && (isSecretKey(k) || isStrongSecretKey(k)) && e ? `${key}${eq}${e}` : whole;
+    }),
+  );
+  try {
+    parseToml(out);
+    return out;
+  } catch {
+    return incoming;
+  }
 }
 
 /** Copy one file, rewriting paths inside it. Returns a warning if something couldn't be done. */
@@ -434,24 +528,36 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
     // A leftover -wal from this machine would be replayed over the imported database.
     // (They are in the backup with the rest of the folder.)
     for (const ext of ['-wal', '-shm', '-journal']) await fsp.rm(dest + ext, { force: true });
+    // The bundle carries a -wal/-journal only when the database couldn't be snapshotted; place it
+    // before the database, so the path remap below sees the complete data (the -shm is rebuilt).
+    for (const ext of ['-wal', '-journal']) if (await exists(src + ext)) await place(src + ext, dest + ext);
+    await fsp.rm(src + '-shm', { force: true });
     await place(src, dest);
     if (rw.isEmpty) return;
     const r = await remapDbPaths(dest, rw);
     if (!r.ok) return `paths inside this database were not updated (${r.reason})`;
     return;
   }
-  if (rw.isEmpty) return place(src, dest);
   if (ext === '.jsonl') {
+    if (rw.isEmpty) return place(src, dest);
     // Conversation history: only rewrite values that are whole paths (cwd, file_path, ...).
     return transformJsonl(src, dest, (v) => rw.rewriteJson(v, false));
   }
   if (ext === '.json') {
     const text = await fsp.readFile(src, 'utf8');
     try {
-      const v = JSON.parse(text) as unknown;
-      const r = rw.rewriteJson(v, true);
+      const v = parseJsonLenient(text);
+      let r = rw.isEmpty ? v : rw.rewriteJson(v, true);
+      // Keys blanked at export keep the value this computer already has for them.
+      if (text.includes('""') && (await exists(dest))) {
+        try {
+          r = fillBlanks(r, parseJsonLenient(await fsp.readFile(dest, 'utf8')));
+        } catch {
+          /* the existing file isn't JSON */
+        }
+      }
       // Keep the original layout: compact files stay compact (pretty-printing doubled Codex's state file).
-      const indent = /^[\[{]\s*\n(\s+)/.exec(text)?.[1]?.length ?? 0;
+      const indent = /^﻿?[\[{]\s*\n(\s+)/.exec(text)?.[1]?.length ?? 0;
       const out = JSON.stringify(r) === JSON.stringify(v) ? text : JSON.stringify(r, null, indent) + (text.endsWith('\n') ? '\n' : '');
       return writeFile(dest, out);
     } catch {
@@ -460,7 +566,8 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
   }
   if (ext === '.toml') {
     const text = await fsp.readFile(src, 'utf8');
-    const out = rw.rewriteToml(text);
+    let out = rw.isEmpty ? text : rw.rewriteToml(text);
+    if (/=\s*""/.test(out) && (await exists(dest))) out = fillBlanksToml(out, await fsp.readFile(dest, 'utf8'));
     if (out !== text) {
       try {
         parseToml(out);
@@ -527,7 +634,7 @@ export const BACKUP_INFO = 'backup.json';
 export interface BackupInfo {
   createdAt: string;
   /** For each target: its path and whether it existed (and so was copied into the backup). */
-  targets: { name: 'claude' | 'claude.json' | 'codex'; path: string; existed: boolean }[];
+  targets: { name: 'claude' | 'claude.json' | 'codex'; path: string; existed: boolean; /** Set once moved back by a rollback. */ restoredAt?: string }[];
   /** Set when the backup was moved back into place by a rollback; it can't be used again. */
   usedAt?: string;
 }

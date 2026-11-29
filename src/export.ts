@@ -20,9 +20,11 @@ import {
   SQLITE_SIDECAR,
   findSecretLikeKeys,
   findSecretLikeTomlKeys,
+  parseJsonLenient,
   sanitizeClaudeJson,
   stripMcpSecretsJson,
   stripSecretsJson,
+  stripSecretsJsonText,
   stripMcpSecretsToml,
   shouldSkip,
 } from './rules.js';
@@ -119,11 +121,12 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         : { files: [], skipped: [], symlinks: [], errors: [] };
       errors.push(...w.errors.map((e) => ({ path: `~/.claude/${e.rel}`, message: e.message })));
       skipped.push(...w.skipped.map((s) => `claude: ${s}`), ...w.symlinks.map((s) => `claude: ${s} (symlink)`));
+      warnSymlinks('~/.claude', w.symlinks);
       w.files = await collect('claude', '~/.claude', w.files, path.join(stage, 'claude', 'config'));
 
       let claudeJson: Record<string, unknown> | null = null;
       if (hasClaudeJson) {
-        const parsed = JSON.parse(await fsp.readFile(loc.claudeJson, 'utf8')) as Record<string, unknown>;
+        const parsed = parseJsonLenient(await fsp.readFile(loc.claudeJson, 'utf8')) as Record<string, unknown>;
         const { value, removed } = sanitizeClaudeJson(parsed);
         claudeJson = value;
         skipped.push(...removed.map((k) => `claude: .claude.json key "${k}"`));
@@ -138,30 +141,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         }
         await writeFile(path.join(stage, 'claude', 'claude.json'), JSON.stringify(out, null, 2));
       }
-      for (const f of w.files.filter((f) => /^settings(\.local)?\.json$|(^|\/)\.mcp\.json$/.test(f.rel))) {
-        const staged = path.join(stage, 'claude', 'config', ...f.rel.split('/'));
-        try {
-          const parsed = JSON.parse(await fsp.readFile(staged, 'utf8')) as unknown;
-          if (!opts.keepSecrets) {
-            // .mcp.json holds servers either under "mcpServers" or at the top level (plugins).
-            const isMcpFile = f.rel.endsWith('.mcp.json');
-            const p = parsed as Record<string, unknown>;
-            const wrapped = isMcpFile && !('mcpServers' in p) ? { mcpServers: p } : parsed;
-            const r = stripSecretsJson(wrapped, ['mcpServers', 'env']);
-            if (r.stripped.length) {
-              const value = wrapped === parsed ? r.value : (r.value as Record<string, unknown>).mcpServers;
-              await writeFile(staged, JSON.stringify(value, null, 2));
-              stripped.push(...r.stripped.map((p) => `~/.claude/${f.rel} ${p}`));
-            }
-          }
-          const isMcp = f.rel.endsWith('.mcp.json') && !('mcpServers' in (parsed as Record<string, unknown>));
-          const now = opts.keepSecrets ? parsed : JSON.parse(await fsp.readFile(staged, 'utf8'));
-          const secrets = findSecretLikeKeys(isMcp ? { mcpServers: now } : now, ['mcpServers', 'env']);
-          if (secrets.length) warnings.push(`~/.claude/${f.rel} contains secret-looking values that were kept: ${secrets.join(', ')}`);
-        } catch {
-          /* not JSON, or not copied */
-        }
-      }
+      // Every JSON config, not only settings.json and .mcp.json: plugins keep OAuth client secrets and
+      // API tokens in files of their own.
+      for (const f of w.files) await scrubJson(f.rel, path.join(stage, 'claude', 'config'), '~/.claude');
 
       const projects = await detectClaudeProjects(loc.claudeDir, claudeJson);
       manifest.claude = { included: true, hasClaudeJson, fileCount: w.files.length, projects };
@@ -179,6 +161,7 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       );
       errors.push(...w.errors.map((e) => ({ path: `~/.codex/${e.rel}`, message: e.message })));
       skipped.push(...w.skipped.map((s) => `codex: ${s}`), ...w.symlinks.map((s) => `codex: ${s} (symlink)`));
+      warnSymlinks('~/.codex', w.symlinks);
       const codexRunning = running.some((r) => r.tool === 'codex');
       w.files = await collect('codex', '~/.codex', w.files, path.join(stage, 'codex'), codexRunning);
       let projects: string[] = [];
@@ -198,6 +181,7 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         const secrets = findSecretLikeTomlKeys(text);
         if (secrets.length) warnings.push(`~/.codex/config.toml contains secret-looking values that were kept: ${secrets.join(', ')}`);
       }
+      for (const f of w.files) await scrubJson(f.rel, path.join(stage, 'codex'), '~/.codex');
       manifest.codex = { included: true, fileCount: w.files.length, projects };
     }
 
@@ -334,6 +318,61 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     }
     progress({ phase: 'collect', tool, done: sized.length, total: sized.length, bytesDone: bytesTotal, bytesTotal });
     return copied;
+  }
+
+  /** Links (and Windows junctions) are not followed; say so, since e.g. a linked skills folder would be missing. */
+  function warnSymlinks(label: string, links: string[]): void {
+    const top = links.filter((l) => !l.includes('/'));
+    for (const l of top)
+      warnings.push(`${label}/${l} is a symbolic link or junction and was not copied. Copy what it points to on the new computer.`);
+    const nested = links.length - top.length;
+    if (nested) warnings.push(`${nested} symbolic link(s) or junction(s) inside ${label} were not copied.`);
+  }
+
+  /**
+   * Blank secrets in a staged .json copy (or, with keepSecrets, warn about them). MCP server and env
+   * blocks get the full check (key names, token-shaped values, args, URLs); everywhere else in the file,
+   * values whose key clearly names a secret are blanked. A file that isn't plain JSON (BOM handled;
+   * comments, trailing commas) is cleaned by text matching instead of being copied as it is.
+   */
+  async function scrubJson(rel: string, stagedRoot: string, label: string): Promise<void> {
+    if (!/\.json$/i.test(rel)) return;
+    const staged = path.join(stagedRoot, ...rel.split('/'));
+    let text: string;
+    try {
+      text = await fsp.readFile(staged, 'utf8');
+    } catch {
+      return; // not copied
+    }
+    const where = `${label}/${rel}`;
+    let hits: string[];
+    let cleaned: string | null = null;
+    try {
+      const parsed = parseJsonLenient(text);
+      // .mcp.json holds servers either under "mcpServers" or at the top level (plugins).
+      const p = parsed as Record<string, unknown>;
+      const wrap = rel.endsWith('.mcp.json') && !!p && typeof p === 'object' && !Array.isArray(p) && !('mcpServers' in p);
+      const r = stripSecretsJson(wrap ? { mcpServers: p } : parsed, ['mcpServers', 'env'], { everywhere: true });
+      hits = r.stripped;
+      if (hits.length) {
+        const value = wrap ? (r.value as Record<string, unknown>).mcpServers : r.value;
+        const indent = /^﻿?[\[{]\s*\n(\s+)/.exec(text)?.[1]?.length ?? 0;
+        cleaned = JSON.stringify(value, null, indent) + (text.endsWith('\n') ? '\n' : '');
+      }
+    } catch {
+      const r = stripSecretsJsonText(text);
+      hits = r.stripped;
+      cleaned = r.text;
+      if (hits.length && !opts.keepSecrets)
+        warnings.push(`${where} is not plain JSON; secret-looking values in it were blanked by text matching. Check it on the new computer.`);
+    }
+    if (!hits.length) return;
+    if (opts.keepSecrets) {
+      warnings.push(`${where} contains secret-looking values that were kept: ${hits.join(', ')}`);
+      return;
+    }
+    if (cleaned !== null && cleaned !== text) await writeFile(staged, cleaned);
+    stripped.push(...hits.map((h) => `${where} ${h}`));
   }
 }
 

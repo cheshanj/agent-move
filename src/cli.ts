@@ -9,6 +9,7 @@ import { resolveLocations, type LocationOverrides } from './locations.js';
 import { parseMapping, type Mapping } from './rewrite.js';
 import { VERSION } from './version.js';
 import { listBackups, restoreBackup } from './restore.js';
+import { findRunningAgents } from './processes.js';
 import { AgentsRunningError } from './import.js';
 import { selfTest } from './selftest.js';
 
@@ -196,6 +197,13 @@ async function main(argv: string[]): Promise<number> {
         if (!/^y(es)?$/i.test(answer)) {
           console.log('Cancelled.');
           return 1;
+        }
+      }
+      if (!values.force) {
+        const running = await findRunningAgents();
+        if (running.length) {
+          for (const r of running) console.error(`  running: ${r.command} (pid ${r.pid})`);
+          throw new Error('Close Claude Code and Codex before undoing, so none of their files are in use. (Or re-run with --force.)');
         }
       }
       const res = await restoreBackup(dir);
