@@ -6,7 +6,7 @@ import path from 'node:path';
 import { test } from 'node:test';
 import * as tar from 'tar';
 import {
-  exportBundle, importBundle, importVault, resolveLocations, encryptVault, decryptVault, generatePassword, VaultPasswordError,
+  exportBundle, importBundle, importVault, restoreBackup, resolveLocations, encryptVault, decryptVault, generatePassword, VaultPasswordError,
 } from '../src/index.js';
 
 async function write(p: string, data: string) {
@@ -113,6 +113,32 @@ test('a keys-only vault export is small and imports on its own', async () => {
     const r = await importBundle(bundle, resolveLocations({ home: h }, {}), { ...opts, vaultPassword: PW });
     assert.ok(r.fromVault.includes('codex/config.toml'));
     assert.ok((await fs.readFile(path.join(h, '.codex', 'config.toml'), 'utf8')).includes('dv-secret'));
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('credential files without sign-ins leave the login files out; a vault import can be undone', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-vault-'));
+  try {
+    const old = await oldMachine(root);
+    const bundle = path.join(root, 'b.tgz');
+    const res = await exportBundle(resolveLocations({ home: old }, {}), {
+      out: bundle, claude: true, codex: true, history: false, vault: { password: PW, logins: false, secretFiles: true },
+    });
+    const files = res.manifest.vault!.files;
+    assert.ok(files.includes('codex/plugins/wa/.npmrc'));
+    assert.ok(!files.includes('codex/auth.json') && !files.includes('claude/config/.credentials.json'), 'sign-ins stay behind');
+
+    const h = path.join(root, 'h');
+    await write(path.join(h, '.codex', 'config.toml'), 'model = "mine"\n');
+    const r = await importVault(bundle, resolveLocations({ home: h }, {}), { password: PW });
+    assert.ok(r.backedUp.some((p) => p.endsWith('config.toml')));
+    assert.ok((await fs.readFile(path.join(h, '.codex', 'config.toml'), 'utf8')).includes('dv-secret'));
+    await restoreBackup(r.backupDir!);
+    assert.equal(await fs.readFile(path.join(h, '.codex', 'config.toml'), 'utf8'), 'model = "mine"\n');
+    // A file the vault added is moved aside on undo.
+    await assert.rejects(fs.stat(path.join(h, '.claude', 'settings.json')));
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

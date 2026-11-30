@@ -293,7 +293,7 @@ async function main(argv: string[]): Promise<number> {
         const r = await importVault(file, loc, { password, maps, log });
         console.log(`\nRestored ${r.written.length} file(s) from the vault.`);
         for (const w of r.warnings) console.log(`Warning: ${w}`);
-        if (r.backupDir) console.log(`The files they replaced are copied in ${r.backupDir}`);
+        if (r.backedUp.length) console.log(`The files they replaced are copied in ${r.backupDir}; "agent-move undo" puts them back.`);
         return 0;
       }
       throw new Error('Usage: agent-move vault export | vault import FILE');

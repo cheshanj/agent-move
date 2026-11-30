@@ -480,7 +480,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     if (!opts.vault) return;
     const rels = new Set<string>();
     if (opts.vault.logins) for (const f of loginFiles) rels.add(f);
-    if (opts.vault.secretFiles) for (const r of skippedRels) if (!r.endsWith('/') && isSecretFile(r)) rels.add(r);
+    // Sign-in files stay behind when sign-ins were left out, even if credential files were asked for.
+    if (opts.vault.secretFiles)
+      for (const r of skippedRels) if (!r.endsWith('/') && isSecretFile(r) && (opts.vault.logins || !loginFiles.includes(r))) rels.add(r);
     for (const rel of rels) {
       const abs = path.join(toolDir, ...rel.split('/'));
       const st = await fsp.stat(abs).catch(() => null);

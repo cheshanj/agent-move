@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import * as tar from 'tar';
 import { exportBundle, importBundle, resolveLocations } from '../src/index.js';
 
 async function write(p: string, data: string) {
@@ -37,6 +38,34 @@ test('linked skills travel with their folder and are relinked on import', async 
     const hook = JSON.parse(await fs.readFile(path.join(nh, '.agents', 'hooks', 'h.json'), 'utf8'));
     assert.equal(hook.cmd, `node ${path.join(nh, '.agents', 'hooks', 'x.js')}`, 'paths inside linked folders are rewritten');
     assert.deepEqual(imp.plan.targets.home, [path.join(nh, '.agents')]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('links with unsafe paths in a crafted manifest are not created', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-ln-'));
+  try {
+    const old = path.join(root, 'old');
+    await write(path.join(old, '.agents', 'skills', 's', 'SKILL.md'), 's');
+    await write(path.join(old, '.claude', 'CLAUDE.md'), 'hi');
+    await fs.mkdir(path.join(old, '.claude', 'skills'), { recursive: true });
+    await fs.symlink(path.join(old, '.agents', 'skills', 's'), path.join(old, '.claude', 'skills', 's'), 'junction');
+    const bundle = path.join(root, 'b.tgz');
+    await exportBundle(resolveLocations({ home: old }, {}), { out: bundle, claude: true, codex: false, history: true });
+    // Rewrite the manifest: the link escapes the Claude folder.
+    const x = path.join(root, 'x');
+    await fs.mkdir(x);
+    await tar.x({ file: bundle, cwd: x });
+    const m = JSON.parse(await fs.readFile(path.join(x, 'manifest.json'), 'utf8'));
+    m.links[0].path = '../.ssh/config';
+    await fs.writeFile(path.join(x, 'manifest.json'), JSON.stringify(m));
+    const crafted = path.join(root, 'c.tgz');
+    await tar.c({ file: crafted, gzip: true, cwd: x }, await fs.readdir(x));
+    const nh = path.join(root, 'new');
+    const r = await importBundle(crafted, resolveLocations({ home: nh }, {}), { maps: [], dryRun: false, allowRunning: true, backup: true, claude: true, codex: false });
+    assert.ok(r.warnings.some((w) => w.includes('unsafe path')));
+    await assert.rejects(fs.lstat(path.join(nh, '.ssh', 'config')));
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }

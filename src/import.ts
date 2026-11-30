@@ -274,6 +274,10 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       const plan = await planImport(m, loc, opts);
       if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings: [], backedUp: [], fromVault: [] };
       if (!opts.vaultPassword) throw new Error('This file holds only keys and sign-ins, locked in a vault. Enter the vault password to import it.');
+      if (!opts.allowRunning) {
+        const running = await findRunningAgents();
+        if (running.length) throw new AgentsRunningError(running);
+      }
       const r = await importVault(bundle, loc, { password: opts.vaultPassword, maps: opts.maps, log, signal });
       return { plan, backupDir: r.backupDir, filesWritten: r.written.length, warnings: r.warnings, backedUp: r.backedUp, fromVault: r.fromVault };
     }
@@ -442,6 +446,12 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       for (const l of manifest.links ?? []) {
         const toolDir = l.tool === 'claude' ? plan.targets.claudeDir : plan.targets.codexDir;
         if (!toolDir) continue;
+        // The manifest is data from the bundle: a link must stay inside its tool folder and point
+        // into one of the restored folders.
+        if (!isSafeRelPath(l.path) || !isSafeRelPath(l.target) || !roots.some((r) => l.target === r || l.target.startsWith(r + '/'))) {
+          warnings.push(`Skipped a link with an unsafe path in the bundle: ${l.path}`);
+          continue;
+        }
         const w = await recreateLink(path.join(toolDir, ...l.path.split('/')), path.join(loc.home, ...l.target.split('/')), l.kind);
         if (w) warnings.push(`${l.tool === 'claude' ? '~/.claude' : '~/.codex'}/${l.path}: ${w}`);
       }
@@ -843,10 +853,15 @@ async function recreateLink(at: string, target: string, kind: 'dir' | 'file'): P
   }
 }
 
+/** A '/'-separated relative path with no "..", ".", empty parts, drive letters or backslashes. */
+function isSafeRelPath(rel: unknown): rel is string {
+  return typeof rel === 'string' && !!rel && rel.split('/').every((p) => p && p !== '.' && p !== '..' && !/[\\:]/.test(p));
+}
+
 /** A bundle path from the vault must stay inside the tool sections (no "..", no absolute paths). */
 function isSafeBundlePath(bp: string): boolean {
   const parts = bp.split('/');
-  return /^(claude|codex|home|dev)$/.test(parts[0]!) && parts.length > 1 && parts.every((p) => p && p !== '.' && p !== '..' && !/[\\:]/.test(p));
+  return /^(claude|codex|home|dev)$/.test(parts[0]!) && parts.length > 1 && isSafeRelPath(bp);
 }
 
 /** Read named entries (small files) from a bundle without unpacking it; stops once all are found. */
@@ -924,6 +939,7 @@ export async function importVault(
   const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-vault-'));
   const result: VaultImportResult = { written: [], fromVault: [], backupDir: null, backedUp: [], warnings: [] };
   const devCache = new Map<string, string>();
+  const info: BackupInfo = { createdAt: new Date().toISOString(), targets: [] };
   try {
     for (const [bp, b64] of Object.entries(data.files)) {
       if (!isSafeBundlePath(bp)) continue;
@@ -937,13 +953,18 @@ export async function importVault(
         if (!d) continue;
         dest = d;
       } else dest = path.join(loc.home, ...parts.slice(1));
-      if (await exists(dest)) {
-        const copy = path.join(backupDir, ...parts);
-        await fsp.mkdir(path.dirname(copy), { recursive: true });
-        await fsp.copyFile(dest, copy);
+      // Every target is recorded in backup.json, so "agent-move undo" can put things back
+      // (a file that wasn't there before is moved aside on undo).
+      const name = `file-${info.targets.length + 1}`;
+      const existed = await exists(dest);
+      await fsp.mkdir(backupDir, { recursive: true });
+      if (existed) {
+        await fsp.copyFile(dest, path.join(backupDir, name));
         result.backedUp.push(dest);
-        result.backupDir = backupDir;
       }
+      info.targets.push({ name, path: dest, existed });
+      await writeFile(path.join(backupDir, BACKUP_INFO), JSON.stringify(info, null, 2));
+      result.backupDir = backupDir;
       const content = Buffer.from(b64, 'base64');
       if (bp === 'claude/claude.json') {
         const incoming = rw.rewriteJson(JSON.parse(content.toString('utf8')), true) as Record<string, unknown>;
