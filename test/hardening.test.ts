@@ -26,6 +26,8 @@ async function bundleText(bundle: string): Promise<string> {
 test('parseJsonc reads comments and trailing commas but keeps strings intact', () => {
   assert.deepEqual(parseJsonc('{\n // c\n "a": "http://x//y", /* b */ "b": [1, 2,],\n}'), { a: 'http://x//y', b: [1, 2] });
   assert.throws(() => parseJsonc('{ "a": '));
+  // Commas inside strings are data, even before a bracket.
+  assert.deepEqual(parseJsonc('{/*c*/"pattern":"[,}]", "list": ["a,]", "b", /* x */ ], "token":"s",}'), { pattern: '[,}]', list: ['a,]', 'b'], token: 's' });
 });
 
 test('commented JSON gets the full key check; JSON that cannot be read never travels readable', async () => {
