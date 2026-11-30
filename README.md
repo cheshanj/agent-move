@@ -2,8 +2,9 @@
 
 Move your **Claude Code** and **OpenAI Codex CLI** setup to a new computer: settings,
 `CLAUDE.md` / `AGENTS.md`, memory, skills, agents, plugins, MCP servers and
-conversation history. Project paths are rewritten for the new machine, and
-**login tokens are never copied** — you just sign in again.
+conversation history. Project paths are rewritten for the new machine. API keys,
+tokens and sign-ins travel only inside an optional **password-locked vault**; without
+one they are left out and you sign in again.
 
 Works on macOS, Linux and Windows (Node.js 18.17+), including moves between them.
 
@@ -44,11 +45,42 @@ Then sign in: run `claude` and use `/login`, and run `codex login`.
 |-------------|----------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------------|
 | Claude Code | `~/.claude/` (settings, CLAUDE.md, skills, agents, commands, plugins, hooks, project memory and history, todos) and `~/.claude.json` (projects, MCP servers, preferences) | `.credentials.json`, the `oauthAccount`/API key/user id fields of `~/.claude.json`, caches (`statsig`, `cache`, `cached*`), shell snapshots, IDE locks, running-session registry, logs |
 | Codex       | `~/.codex/` (`config.toml`, `AGENTS.md`, prompts, `sessions/`, `history.jsonl`, `state_*.sqlite`) | `auth.json`, `auth.json.bak`, `.credentials.json` (MCP OAuth tokens), `.sandbox-secrets/`, `.sandbox*/`, `cache/`, `*-locks/`, `logs_*.sqlite`, `sandbox*.log`, `log/`, temp files |
-| Everywhere  |                                                                                                    | `*.key`, `*.pem`, `.env*`, `*.lock`, `node_modules`, `.git` (outside `plugins/`), symlinks   |
+| Everywhere  |                                                                                                    | `*.key`, `*.pem`, `.env*`, `*.lock`, `node_modules`, `.git` (outside `plugins/`)              |
+
+Linked skills and folders (symlinks, or junctions on Windows, such as skills that point into
+`~/.agents/skills`) are followed. The folder they point to is packed too, the whole top-level
+dot-folder when it is 200 MB or less, and the links are rebuilt on the new computer. Links into
+`node_modules` or inside the config folder are ignored, and links outside your home folder are
+listed as warnings.
 
 Codex's SQLite databases are copied as a consistent snapshot (Node.js 22.5+), even while Codex runs, and paths stored inside them (`threads.cwd`, `rollout_path`, project roots) are rewritten on import. Earlier `*.agentmove.tgz` bundles inside a config folder are never packed again.
 
-API keys and tokens are blanked by default and listed, so you can re-enter them. That covers MCP server settings in `~/.claude.json`, `settings.json`, `.mcp.json` and Codex `config.toml` (secret-looking `env` values and headers, values after flags such as `--api-key` in `args`, URL passwords and key-like query values, and anything that looks like a token), `env` tokens such as `ANTHROPIC_AUTH_TOKEN` in `settings.json`, and Codex `[model_providers.*]` bearer tokens. `${VAR}` placeholders are kept; if the new computer already has a value for the same server, it is kept. Use `--keep-secrets` to carry them over.
+API keys and tokens are blanked by default and listed, so you can re-enter them. That covers MCP server settings in `~/.claude.json`, `settings.json`, `.mcp.json` and Codex `config.toml` (secret-looking `env` values and headers, values after flags such as `--api-key` in `args`, URL passwords and key-like query values, and anything that looks like a token), `env` tokens such as `ANTHROPIC_AUTH_TOKEN` in `settings.json`, and Codex `[model_providers.*]` bearer tokens. `${VAR}` placeholders are kept; if the new computer already has a value for the same server, it is kept. To carry them over, use the vault (below). `--keep-secrets` still exists and keeps them in plain text, which is not recommended.
+
+## The vault
+
+The vault keeps your API keys, tokens and sign-ins in the bundle, encrypted with a password
+(scrypt and AES-256-GCM, using only Node's built-in crypto). The readable files in the bundle
+keep the blanks, and import puts the original values back when you give the password, so you
+don't have to rotate or re-enter anything.
+
+```sh
+agent-move export --vault                     # asks for a password (12+ characters)
+agent-move export --vault --generate-password # makes a six-word password and shows it once
+agent-move import FILE                        # asks for the vault password
+```
+
+- By default the vault also carries your Claude and Codex sign-ins (`.credentials.json`,
+  `auth.json` and the login fields of `~/.claude.json`). Add `--no-logins` to leave them out.
+- `--secret-files` also locks files such as `.npmrc` or `creds.json` (1 MB or less each) that
+  are otherwise left out.
+- Values from the vault replace values already on the new computer. The old files are backed up first.
+- Import without the password and everything else is restored; the keys stay locked and you can
+  unlock them later with `agent-move vault import FILE`.
+- `agent-move vault export` makes a small keys-only bundle, handy for moving only credentials.
+- `AGENT_MOVE_PASSWORD` sets the password for scripts. A wrong password writes nothing.
+
+The app offers the same choice on the export screen ("Lock them in a vault") and asks for the password on import.
 
 Export streams files straight from your folders into the bundle; only small config files and database snapshots are staged in the temp folder, so it doesn't need a second full copy of your data.
 
@@ -80,7 +112,7 @@ The import preview lists every project and flags paths that don't exist on the n
 - Files that can't be read during export are listed instead of silently dropped, and files whose names Windows can't create are skipped with a warning.
 - Existing files are backed up to `~/.agent-move-backups/<timestamp>/` before import
   (`--no-backup` to skip), and `agent-move undo` puts them back. Undo moves the current files into the backup folder rather than deleting them. Files on the new computer that are not in the bundle are left alone.
-- The new computer's own login in `~/.claude.json` and `~/.codex/auth.json` is kept.
+- The new computer's own login in `~/.claude.json` and `~/.codex/auth.json` is kept, unless the vault carries sign-ins and you unlock it.
 - Export warns about secret-looking values it keeps, such as API keys in MCP server `env`
   blocks, so you can decide whether to rotate them.
 - **The bundle contains your chat history**, which may include anything you pasted into a
@@ -90,8 +122,11 @@ The import preview lists every project and flags paths that don't exist on the n
 
 ```
 agent-move export  [-o FILE] [--no-claude] [--no-codex] [--no-history]
+                   [--vault [--generate-password] [--no-logins] [--secret-files]]
 agent-move inspect FILE
 agent-move import  FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup] [--no-claude] [--no-codex]
+agent-move vault export [-o FILE] [--generate-password] [--no-logins] [--secret-files]
+agent-move vault import FILE      # unlock only the keys and sign-ins
 agent-move undo    [BACKUP_DIR]   # put back what was there before the last import
 ```
 

@@ -30,6 +30,21 @@ export interface Manifest {
   errors?: { path: string; message: string }[];
   /** Secret values (MCP API keys etc.) that were blanked; re-enter them on the new computer. */
   strippedSecrets?: string[];
+  /**
+   * Links inside ~/.claude or ~/.codex (e.g. skills that are junctions into ~/.agents) that point
+   * elsewhere in the home folder. Their targets travel under "home/", and import recreates the links.
+   */
+  links?: LinkRecord[];
+  /** Folders from the home folder packed under "home/" because links point into them. */
+  home?: { roots: string[]; fileCount: number } | null;
+  /**
+   * Present when keys were locked in a password-protected vault (vault.enc). Lists bundle paths
+   * only, never values. `files` are config files whose blanked copy the vault replaces, plus
+   * sign-in and secret files that travel only inside the vault.
+   */
+  vault?: { files: string[]; logins: boolean };
+  /** A keys-only bundle (agent-move vault export): just the vault, no settings or history. */
+  vaultOnly?: boolean;
   /** Every file in the bundle (bundle-relative, '/'-separated) with size and sha256. */
   files?: BundleFile[];
 }
@@ -38,4 +53,13 @@ export interface BundleFile {
   path: string;
   size: number;
   sha256: string;
+}
+
+export interface LinkRecord {
+  tool: 'claude' | 'codex';
+  /** '/'-separated path of the link inside the tool's folder. */
+  path: string;
+  /** '/'-separated target, relative to the home folder. */
+  target: string;
+  kind: 'dir' | 'file';
 }

@@ -43,6 +43,9 @@ const CODEX_EXCLUDE_TOP_PATTERN = /^(.*-locks|logs_\d+\.sqlite.*|sandbox.*\.log|
 const SECRET_FILE =
   /(^|\/)(\.env(\..*)?|[^/]*\.(key|pem|p12|pfx)|[^/]*credentials[^/]*\.json|creds\.json|auth\.json(\.[^/]*)?|[._]netrc|\.npmrc|\.pypirc|\.git-credentials|id_(rsa|dsa|ecdsa|ed25519))$/i;
 
+/** A file that holds credentials by its name (.env, keys, .npmrc, creds.json and so on). */
+export const isSecretFile = (rel: string) => SECRET_FILE.test(rel);
+
 export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean): boolean {
   const parts = rel.split('/');
   if (excludeTop.has(parts[0]!)) return true;
@@ -67,6 +70,9 @@ export function shouldSkip(rel: string, excludeTop: Set<string>, isDir: boolean)
 }
 
 /** Keys removed from ~/.claude.json: account identity, tokens and per-machine caches. */
+/** Keys of ~/.claude.json that make up the sign-in (moved only inside a vault). */
+export const CLAUDE_LOGIN_KEYS = ['oauthAccount', 'primaryApiKey', 'customApiKeyResponses'];
+
 const CLAUDE_JSON_DROP = [
   /^oauthAccount$/,
   /^primaryApiKey$/,

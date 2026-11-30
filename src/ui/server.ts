@@ -15,7 +15,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detect } from '../detect.js';
 import { exportBundle } from '../export.js';
-import { AgentsRunningError, NotEnoughSpaceError, importBundle } from '../import.js';
+import { AgentsRunningError, NotEnoughSpaceError, checkVaultPassword, importBundle } from '../import.js';
+import { VaultPasswordError, checkPassword, generatePassword } from '../vault.js';
 import { findRunningAgents } from '../processes.js';
 import type { Locations } from '../locations.js';
 import type { ProgressEvent } from '../progress.js';
@@ -295,12 +296,24 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const codex = bool(b.codex, true);
       if (!claude && !codex) throw new HttpError(400, 'Pick Claude Code, Codex or both.');
       const history = bool(b.history, true);
-      const keepSecrets = bool(b.keepSecrets, false);
+      // Keys and sign-ins: left out (default), locked in a password vault, or copied as plain text.
+      const secrets = b.secrets === 'vault' || b.secrets === 'plain' ? b.secrets : bool(b.keepSecrets, false) ? 'plain' : 'leave';
+      const keepSecrets = secrets === 'plain';
+      let vault: { password: string; logins: boolean; secretFiles: boolean } | undefined;
+      if (secrets === 'vault') {
+        const password = typeof b.password === 'string' ? b.password : '';
+        try {
+          checkPassword(password);
+        } catch (e) {
+          throw new HttpError(400, (e as Error).message);
+        }
+        vault = { password, logins: bool(b.logins, true), secretFiles: bool(b.secretFiles, false) };
+      }
       return {
         out,
         job: startJob(async (onProgress, signal) => {
           await fsp.mkdir(path.dirname(out), { recursive: true });
-          const res = await exportBundle(loc, { out, claude, codex, history, keepSecrets, onProgress, signal, log });
+          const res = await exportBundle(loc, { out, claude, codex, history, keepSecrets, ...(vault ? { vault } : {}), onProgress, signal, log });
           const st = await fsp.stat(res.out);
           return { out: res.out, bytes: st.size, manifest: res.manifest, skipped: res.skipped };
         }),
@@ -321,16 +334,27 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       return { file, bytes: st.size, plan: res.plan, freeBytes: await freeBytes(loc.home), running: await findRunningAgents() };
     },
 
+    'POST /api/generate-password': async () => ({ password: generatePassword() }),
+
     'POST /api/import': async (b) => {
       const file = bundlePath(b.file);
       const maps = parseMaps(b.maps);
       const claude = bool(b.claude, true);
       const codex = bool(b.codex, true);
       const allowRunning = bool(b.allowRunning, false);
+      const vaultPassword = typeof b.vaultPassword === 'string' && b.vaultPassword ? b.vaultPassword : undefined;
+      // Check the password up front (the vault is stored first, so this is quick).
+      if (vaultPassword) {
+        try {
+          await checkVaultPassword(file, vaultPassword);
+        } catch (e) {
+          throw new HttpError(400, e instanceof VaultPasswordError ? "That password doesn't open the vault. Check it and try again, or leave it empty to import without your keys." : (e as Error).message);
+        }
+      }
       return {
         job: startJob(async (onProgress, signal) => {
-          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, allowRunning, onProgress, signal, log });
-          return { backupDir: res.backupDir, backedUp: res.backedUp, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings };
+          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, allowRunning, onProgress, signal, log, ...(vaultPassword ? { vaultPassword } : {}) });
+          return { backupDir: res.backupDir, backedUp: res.backedUp, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings, fromVault: res.fromVault };
         }),
       };
     },

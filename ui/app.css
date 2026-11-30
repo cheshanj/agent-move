@@ -211,3 +211,7 @@ details summary { cursor: pointer }
   .signin > div { grid-template-columns: 1fr }
 }
 @media (prefers-reduced-motion: reduce) { .bar i, .sizebar .track i { transition: none } }
+
+.vault { padding: 4px 0 0 32px }
+.pwrow { display: grid; grid-template-columns: 1fr 1fr; gap: 8px }
+@media (max-width: 560px) { .pwrow { grid-template-columns: 1fr } .vault { padding-left: 0 } }
