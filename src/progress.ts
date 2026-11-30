@@ -3,7 +3,7 @@ export type ProgressPhase = 'collect' | 'pack' | 'unpack' | 'backup' | 'write';
 export interface ProgressEvent {
   phase: ProgressPhase;
   /** Which tool's files, when the phase is per tool. */
-  tool?: 'claude' | 'codex';
+  tool?: 'claude' | 'codex' | 'home';
   done: number;
   total: number;
   /** '/'-separated path relative to the tool's folder, for per-file phases. */

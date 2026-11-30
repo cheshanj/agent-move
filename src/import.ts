@@ -24,7 +24,10 @@ import {
   parseJsonLenient,
   shouldSkip,
   windowsNameProblem,
+  CLAUDE_LOGIN_KEYS,
 } from './rules.js';
+import { VAULT_FILE, decryptVault } from './vault.js';
+import { devDestination, installVscodeExtensions, isMergedDevFile, mergeLines } from './devsetup.js';
 import { throttle, type ProgressFn } from './progress.js';
 
 export interface ImportOptions {
@@ -39,6 +42,16 @@ export interface ImportOptions {
   signal?: AbortSignal;
   /** Import even if Claude Code or Codex is running (they may overwrite or lock files). */
   allowRunning?: boolean;
+  /**
+   * Password for the bundle's vault. With it, keys, tokens and (if the vault has them) sign-ins
+   * are put back exactly; a wrong one rejects with VaultPasswordError before anything is written.
+   * Without it, the vault is left closed and those values stay blank.
+   */
+  vaultPassword?: string;
+  /** Restore the bundle's developer setup (git, SSH, VS Code, shell profiles...). Default: true. */
+  dev?: boolean;
+  /** Install the bundle's VS Code extensions with the `code` command, if it is there. Default: false. */
+  installExtensions?: boolean;
 }
 
 export class AgentsRunningError extends Error {
@@ -62,7 +75,15 @@ export interface ImportPlan {
   projects: ProjectPlan[];
   /** Claude history folders whose original path is unknown; copied under their old name. */
   unknownClaudeProjects: string[];
-  targets: { claudeDir?: string; claudeJson?: string; codexDir?: string };
+  targets: {
+    claudeDir?: string;
+    claudeJson?: string;
+    codexDir?: string;
+    /** Linked folders restored under the home folder. */
+    home?: string[];
+    /** Developer-setup files written on this computer (bundle path -> destination). */
+    dev?: { bundlePath: string; dest: string; item: string; rel: string }[];
+  };
   /** Bundle files that can't be created on this OS (e.g. CON, trailing dot on Windows); they are skipped. */
   invalidNames: { path: string; problem: string }[];
   /** Up-front sizes for a free-space check. */
@@ -77,6 +98,10 @@ export interface ImportResult {
   warnings: string[];
   /** Which targets had files that were backed up (empty when this computer had nothing yet). */
   backedUp: string[];
+  /** Files restored from the vault (bundle paths); empty when there was no vault or no password. */
+  fromVault: string[];
+  /** VS Code extensions installed with the `code` command. */
+  extensionsInstalled?: string[];
 }
 
 /** Unpack a bundle into a temporary folder and verify its checksums. Caller removes the folder. */
@@ -165,7 +190,7 @@ export function buildMappings(manifest: Manifest, loc: Locations, userMaps: Mapp
   ];
 }
 
-export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<ImportOptions, 'maps' | 'claude' | 'codex'>): Promise<ImportPlan> {
+export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<ImportOptions, 'maps' | 'claude' | 'codex' | 'dev'>): Promise<ImportPlan> {
   const mappings = buildMappings(manifest, loc, opts.maps);
   const rw = new PathRewriter(mappings, currentStyle());
   const projects: ProjectPlan[] = [];
@@ -192,13 +217,34 @@ export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<
       if (problem) invalidNames.push({ path: f.path, problem });
     }
   }
+  // Linked folders come along with the tool whose links point into them.
+  const linkTools = new Set((manifest.links ?? []).map((l) => l.tool));
+  const withHome = !!manifest.home?.roots.length && ((opts.claude && linkTools.has('claude')) || (opts.codex && linkTools.has('codex')));
+  const homeTargets = withHome ? manifest.home!.roots.map((r) => path.join(loc.home, ...r.split('/'))) : [];
+  // Developer setup: every file the bundle has for it, readable or in the vault.
+  const dev: NonNullable<ImportPlan['targets']['dev']> = [];
+  if (opts.dev !== false && manifest.dev) {
+    const cache = new Map<string, string>();
+    for (const item of manifest.dev.items) {
+      for (const rel of [...item.files, ...item.vaulted]) {
+        const dest = await devDestination(item.id, rel, loc.home, process.platform, cache);
+        if (dest) dev.push({ bundlePath: `dev/${item.id}/${rel}`, dest, item: item.id, rel });
+      }
+    }
+  }
   const files = (manifest.files ?? []).filter(
-    (f) => (opts.claude && f.path.startsWith('claude/')) || (opts.codex && f.path.startsWith('codex/')),
+    (f) =>
+      (opts.claude && f.path.startsWith('claude/')) ||
+      (opts.codex && f.path.startsWith('codex/')) ||
+      (withHome && f.path.startsWith('home/')) ||
+      (dev.length > 0 && f.path.startsWith('dev/')),
   );
   const writeBytes = files.reduce((a, f) => a + f.size, 0);
   let backupBytes = 0;
   if (opts.claude && manifest.claude) backupBytes += (await sizeOf(loc.claudeDir)) + (await sizeOf(loc.claudeJson));
   if (opts.codex && manifest.codex) backupBytes += await sizeOf(loc.codexDir);
+  for (const t of homeTargets) backupBytes += await sizeOf(t);
+  for (const d of dev) backupBytes += await sizeOf(d.dest);
   return {
     manifest,
     mappings,
@@ -210,6 +256,8 @@ export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<
       ...(opts.claude && manifest.claude ? { claudeDir: loc.claudeDir } : {}),
       ...(opts.claude && manifest.claude?.hasClaudeJson ? { claudeJson: loc.claudeJson } : {}),
       ...(opts.codex && manifest.codex ? { codexDir: loc.codexDir } : {}),
+      ...(homeTargets.length ? { home: homeTargets } : {}),
+      ...(dev.length ? { dev } : {}),
     },
   };
 }
@@ -219,13 +267,29 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
   const progress = throttle(opts.onProgress);
   const signal = opts.signal;
   signal?.throwIfAborted();
+  // A keys-only bundle (vault export) is small: send it to importVault.
+  if ((await fsp.stat(bundle)).size < 64 * 1024 * 1024) {
+    const m = await readManifest(bundle, signal);
+    if (m.vaultOnly) {
+      const plan = await planImport(m, loc, opts);
+      if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings: [], backedUp: [], fromVault: [] };
+      if (!opts.vaultPassword) throw new Error('This file holds only keys and sign-ins, locked in a vault. Enter the vault password to import it.');
+      if (!opts.allowRunning) {
+        const running = await findRunningAgents();
+        if (running.length) throw new AgentsRunningError(running);
+      }
+      const r = await importVault(bundle, loc, { password: opts.vaultPassword, maps: opts.maps, log, signal });
+      return { plan, backupDir: r.backupDir, filesWritten: r.written.length, warnings: r.warnings, backedUp: r.backedUp, fromVault: r.fromVault };
+    }
+  }
   if (opts.dryRun) {
     // A preview needs only the manifest: read it without unpacking everything.
     const manifest = await readManifest(bundle, signal);
     const plan = await planImport(manifest, loc, opts);
-    return { plan, backupDir: null, filesWritten: 0, warnings: [], backedUp: [] };
+    return { plan, backupDir: null, filesWritten: 0, warnings: [], backedUp: [], fromVault: [] };
   }
   // Check what can be checked before the long unpack.
+  if (opts.vaultPassword) await checkVaultPassword(bundle, opts.vaultPassword, signal);
   if (!opts.allowRunning) {
     const running = await findRunningAgents();
     if (running.length) throw new AgentsRunningError(running);
@@ -241,9 +305,31 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
   let writing = false;
   try {
     const plan = await planImport(manifest, loc, opts);
-    if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings, backedUp: [] };
+    if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings, backedUp: [], fromVault: [] };
 
     signal?.throwIfAborted();
+
+    // Open the vault before anything is written, so a wrong password changes nothing.
+    const fromVault: string[] = [];
+    let vaultLogins = false;
+    if (manifest.vault) {
+      if (opts.vaultPassword) {
+        const data = await decryptVault(await fsp.readFile(path.join(dir, VAULT_FILE)), opts.vaultPassword);
+        for (const [bp, b64] of Object.entries(data.files)) {
+          if (!isSafeBundlePath(bp)) continue;
+          const at = path.join(dir, ...bp.split('/'));
+          await fsp.mkdir(path.dirname(at), { recursive: true });
+          await fsp.writeFile(at, Buffer.from(b64, 'base64'));
+          fromVault.push(bp);
+        }
+        vaultLogins = manifest.vault.logins;
+      } else {
+        warnings.push(
+          `${manifest.vault.files.length} file(s) with keys${manifest.vault.logins ? ' and sign-ins' : ''} are locked in the vault and were not restored. Import again with the vault password to add them.`,
+        );
+      }
+    }
+    const vaultPaths = new Set(fromVault);
 
     const rw = new PathRewriter(plan.mappings, currentStyle());
     // The backup is a full copy of what is there now; make sure it fits before touching anything.
@@ -264,23 +350,24 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     const sizes = new Map((manifest.files ?? []).map((f) => [f.path, f.size]));
     let filesWritten = 0;
 
-    const writeAll = async (tool: 'claude' | 'codex', bundleRoot: string, destRoot: string, mapRel: (rel: string) => string | null) => {
+    const writeAll = async (tool: 'claude' | 'codex' | 'home', bundleRoot: string, destRoot: string, mapRel: (rel: string) => string | null) => {
       const { files } = await walk(path.join(dir, ...bundleRoot.split('/')), () => false);
       const bytesTotal = files.reduce((a, f) => a + (sizes.get(`${bundleRoot}/${f.rel}`) ?? 0), 0);
       let bytesDone = 0;
-      log(`Writing ${files.length} ${tool === 'claude' ? 'Claude Code' : 'Codex'} files to ${destRoot}`);
+      log(`Writing ${files.length} ${tool === 'claude' ? 'Claude Code' : tool === 'codex' ? 'Codex' : 'linked'} files to ${destRoot}`);
       for (const [i, f] of files.entries()) {
         signal?.throwIfAborted();
         progress({ phase: 'write', tool, done: i, total: files.length, path: f.rel, bytesDone, bytesTotal });
         bytesDone += sizes.get(`${bundleRoot}/${f.rel}`) ?? 0;
         if (invalid.has(`${bundleRoot}/${f.rel}`)) continue;
         // A file that failed to read during export is in the archive (padded) but not in the manifest.
-        if (manifest.files && !sizes.has(`${bundleRoot}/${f.rel}`)) {
+        const fromTheVault = vaultPaths.has(`${bundleRoot}/${f.rel}`);
+        if (manifest.files && !sizes.has(`${bundleRoot}/${f.rel}`) && !fromTheVault) {
           warnings.push(`Skipped ${bundleRoot}/${f.rel}: it could not be read completely on the old computer.`);
           continue;
         }
         // Never write login files or other excluded content, even if a bundle carries them.
-        if (shouldSkip(f.rel, tool === 'claude' ? CLAUDE_EXCLUDE_TOP : CODEX_EXCLUDE_TOP, false)) {
+        if (!fromTheVault && shouldSkip(f.rel, tool === 'claude' ? CLAUDE_EXCLUDE_TOP : tool === 'codex' ? CODEX_EXCLUDE_TOP : new Set<string>(), false)) {
           warnings.push(`Skipped ${bundleRoot}/${f.rel}: agent-move never imports this kind of file.`);
           continue;
         }
@@ -289,7 +376,7 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
         // Database sidecars (-wal/-shm) are moved together with their database, before it.
         if (!(await exists(f.abs))) continue;
         const w = await writeTransformed(f.abs, path.join(destRoot, ...rel.split('/')), rw, true);
-        if (w) warnings.push(`${tool === 'claude' ? '~/.claude' : '~/.codex'}/${rel}: ${w}`);
+        if (w) warnings.push(`${tool === 'claude' ? '~/.claude' : tool === 'codex' ? '~/.codex' : '~'}/${rel}: ${w}`);
         filesWritten++;
       }
       progress({ phase: 'write', tool, done: files.length, total: files.length, bytesDone: bytesTotal, bytesTotal });
@@ -344,12 +431,65 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
           existing = {};
         }
       }
-      await writeFile(loc.claudeJson, JSON.stringify(mergeClaudeJson(existing, rewritten), null, 2));
+      await writeFile(loc.claudeJson, JSON.stringify(mergeClaudeJson(existing, rewritten, { takeLogin: vaultLogins }), null, 2));
       filesWritten++;
     }
 
     // ---- Codex ----
     if (plan.targets.codexDir) await writeAll('codex', 'codex', loc.codexDir, (rel) => rel);
+
+    // ---- Linked folders, then the links that point into them ----
+    if (plan.targets.home?.length) {
+      // Only the roots this plan restores (and backed up) are written.
+      const roots = manifest.home!.roots;
+      await writeAll('home', 'home', loc.home, (rel) => (roots.some((r) => rel === r || rel.startsWith(r + '/')) ? rel : null));
+      for (const l of manifest.links ?? []) {
+        const toolDir = l.tool === 'claude' ? plan.targets.claudeDir : plan.targets.codexDir;
+        if (!toolDir) continue;
+        // The manifest is data from the bundle: a link must stay inside its tool folder and point
+        // into one of the restored folders.
+        if (!isSafeRelPath(l.path) || !isSafeRelPath(l.target) || !roots.some((r) => l.target === r || l.target.startsWith(r + '/'))) {
+          warnings.push(`Skipped a link with an unsafe path in the bundle: ${l.path}`);
+          continue;
+        }
+        const w = await recreateLink(path.join(toolDir, ...l.path.split('/')), path.join(loc.home, ...l.target.split('/')), l.kind);
+        if (w) warnings.push(`${l.tool === 'claude' ? '~/.claude' : '~/.codex'}/${l.path}: ${w}`);
+      }
+    }
+
+    // ---- Developer setup ----
+    let extensionsInstalled: string[] | undefined;
+    if (plan.targets.dev?.length) {
+      const items = new Map(manifest.dev!.items.map((i) => [i.id, i]));
+      log(`Writing ${plan.targets.dev.length} developer setup file(s)`);
+      for (const d of plan.targets.dev) {
+        signal?.throwIfAborted();
+        const src = path.join(dir, ...d.bundlePath.split('/'));
+        if (invalid.has(d.bundlePath) || !(await exists(src))) continue;
+        const item = items.get(d.item)!;
+        const fromTheVault = vaultPaths.has(d.bundlePath);
+        // Private keys and credential files come only from the vault (or were kept in plain text on purpose).
+        if (!fromTheVault && !item.files.includes(d.rel)) continue;
+        if (manifest.files && !sizes.has(d.bundlePath) && !fromTheVault) continue;
+        // A copy with blanked keys must not replace a working file on this computer.
+        if (!fromTheVault && item.blanked.includes(d.rel) && (await exists(d.dest))) {
+          warnings.push(`${d.dest}: kept the file already on this computer, because the keys in the moved copy are locked in the vault.`);
+          continue;
+        }
+        const w = await writeDevFile(src, d.dest, d.item, d.rel, rw);
+        if (w) warnings.push(`${d.dest}: ${w}`);
+        filesWritten++;
+      }
+      const ext = manifest.dev!.vscodeExtensions ?? [];
+      if (ext.length && opts.installExtensions) {
+        log(`Installing ${ext.length} VS Code extension(s)`);
+        const r = await installVscodeExtensions(ext);
+        extensionsInstalled = r.installed;
+        if (r.warning) warnings.push(r.warning);
+      } else if (ext.length) {
+        warnings.push(`Your ${ext.length} VS Code extension(s) were not installed. Run "agent-move import" with --install-extensions, or: code ${ext.map((i) => `--install-extension ${i}`).join(' ')}`);
+      }
+    }
 
     // Nothing existed before, so the backup only served the rollback; don't leave an empty one behind.
     if (backupDir && !backedUp.length) {
@@ -357,7 +497,7 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       await fsp.rmdir(path.dirname(backupDir)).catch(() => {});
       backupDir = null;
     }
-    return { plan, backupDir, filesWritten, warnings, backedUp };
+    return { plan, backupDir, filesWritten, warnings, backedUp, fromVault, ...(extensionsInstalled ? { extensionsInstalled } : {}) };
   } catch (e) {
     // A failed or cancelled import must not leave a half-written profile behind.
     // Free the unpacked copy first: the failure may be a full disk.
@@ -419,13 +559,19 @@ async function requireFreeSpace(dir: string, bytes: number, what: string): Promi
 }
 
 /** The new machine keeps its own login, ids and caches; everything else comes from the bundle. */
-export function mergeClaudeJson(existing: Record<string, unknown>, rawIncoming: Record<string, unknown>): Record<string, unknown> {
+export function mergeClaudeJson(
+  existing: Record<string, unknown>,
+  rawIncoming: Record<string, unknown>,
+  opts: { /** The incoming sign-in came from an unlocked vault: use it. */ takeLogin?: boolean } = {},
+): Record<string, unknown> {
   // Keys blanked at export keep the value this computer already has, anywhere in the file.
   const incoming = fillBlanks(rawIncoming, existing) as Record<string, unknown>;
   const out: Record<string, unknown> = { ...existing, ...incoming };
-  // Login and machine ids never come from the bundle, even when this machine has none yet.
-  for (const k of Object.keys(incoming)) if (isMachineLocalClaudeKey(k)) delete out[k];
-  for (const [k, v] of Object.entries(existing)) if (isMachineLocalClaudeKey(k)) out[k] = v;
+  // Login and machine ids never come from the bundle, even when this machine has none yet,
+  // except a sign-in that was carried in the password-protected vault.
+  const fromVault = (k: string) => opts.takeLogin && CLAUDE_LOGIN_KEYS.includes(k) && k in incoming;
+  for (const k of Object.keys(incoming)) if (isMachineLocalClaudeKey(k) && !fromVault(k)) delete out[k];
+  for (const [k, v] of Object.entries(existing)) if (isMachineLocalClaudeKey(k) && !fromVault(k)) out[k] = v;
   const ep = existing.projects as Record<string, unknown> | undefined;
   const ip = incoming.projects as Record<string, unknown> | undefined;
   if (ep || ip) {
@@ -595,6 +741,31 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
   return place(src, dest);
 }
 
+/**
+ * Write one developer-setup file: JSON through the usual path rewriting, known_hosts and
+ * authorized_keys merged with what is there, other text with old paths rewritten line by line,
+ * and SSH files readable by the owner only.
+ */
+async function writeDevFile(src: string, dest: string, item: string, rel: string, rw: PathRewriter): Promise<string | void> {
+  const buf = await fsp.readFile(src);
+  let w: string | void = undefined;
+  if (/\.json$/i.test(rel)) w = await writeTransformedInner(src, dest, rw, false);
+  else if (buf.includes(0) || (item === 'ssh' && /PRIVATE KEY-----|PuTTY-User-Key-File/.test(buf.toString('latin1')))) {
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    await fsp.writeFile(dest, buf);
+  } else {
+    let text = buf.toString('utf8');
+    if (!rw.isEmpty) text = text.split('\n').map((l) => rw.rewriteEmbedded(l)).join('\n');
+    if (isMergedDevFile(item, rel) && (await exists(dest))) text = mergeLines(await fsp.readFile(dest, 'utf8'), text);
+    await writeFile(dest, text);
+  }
+  if (item === 'ssh' && process.platform !== 'win32') {
+    await fsp.chmod(path.dirname(dest), 0o700).catch(() => {});
+    await fsp.chmod(dest, rel.endsWith('.pub') ? 0o644 : 0o600).catch(() => {});
+  }
+  return w;
+}
+
 /** Move a file into place (same drive), falling back to a copy. */
 async function moveFile(src: string, dest: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
@@ -634,7 +805,7 @@ export const BACKUP_INFO = 'backup.json';
 export interface BackupInfo {
   createdAt: string;
   /** For each target: its path and whether it existed (and so was copied into the backup). */
-  targets: { name: 'claude' | 'claude.json' | 'codex'; path: string; existed: boolean; /** Set once moved back by a rollback. */ restoredAt?: string }[];
+  targets: { name: string; path: string; existed: boolean; /** Set once moved back by a rollback. */ restoredAt?: string }[];
   /** Set when the backup was moved back into place by a rollback; it can't be used again. */
   usedAt?: string;
 }
@@ -643,10 +814,12 @@ async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string> 
   const root = path.join(loc.home, '.agent-move-backups', timestamp());
   await fsp.mkdir(root, { recursive: true });
   const info: BackupInfo = { createdAt: new Date().toISOString(), targets: [] };
-  const items: [string | undefined, BackupInfo['targets'][number]['name']][] = [
+  const items: [string | undefined, string][] = [
     [plan.targets.claudeDir, 'claude'],
     [plan.targets.claudeJson, 'claude.json'],
     [plan.targets.codexDir, 'codex'],
+    ...(plan.targets.home ?? []).map((p, i): [string, string] => [p, `home-${i + 1}`]),
+    ...[...new Set((plan.targets.dev ?? []).map((d) => d.dest))].map((p, i): [string, string] => [p, `dev-${i + 1}`]),
   ];
   for (const [target, name] of items) {
     if (!target) continue;
@@ -656,4 +829,165 @@ async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string> 
   }
   await writeFile(path.join(root, BACKUP_INFO), JSON.stringify(info, null, 2));
   return root;
+}
+
+/**
+ * Recreate a link from the bundle: a junction for folders on Windows (no admin rights needed),
+ * a symbolic link elsewhere. A real file or folder already at that spot is left alone.
+ * Returns a warning when the link could not be made as one.
+ */
+async function recreateLink(at: string, target: string, kind: 'dir' | 'file'): Promise<string | void> {
+  const st = await fsp.lstat(at).catch(() => null);
+  if (st && !st.isSymbolicLink()) return 'a file or folder is already there, so the link to ' + target + ' was not recreated';
+  if (st) await fsp.rm(at, { force: true, recursive: false }).catch(() => fsp.rmdir(at));
+  await fsp.mkdir(path.dirname(at), { recursive: true });
+  try {
+    await fsp.symlink(target, at, kind === 'dir' ? 'junction' : 'file');
+  } catch {
+    // File links need extra rights on Windows: fall back to a copy.
+    if (kind === 'file' && (await exists(target))) {
+      await copyFile(target, at);
+      return `copied instead of linked to ${target}`;
+    }
+    return `could not recreate the link to ${target}`;
+  }
+}
+
+/** A '/'-separated relative path with no "..", ".", empty parts, drive letters or backslashes. */
+function isSafeRelPath(rel: unknown): rel is string {
+  return typeof rel === 'string' && !!rel && rel.split('/').every((p) => p && p !== '.' && p !== '..' && !/[\\:]/.test(p));
+}
+
+/** A bundle path from the vault must stay inside the tool sections (no "..", no absolute paths). */
+function isSafeBundlePath(bp: string): boolean {
+  const parts = bp.split('/');
+  return /^(claude|codex|home|dev)$/.test(parts[0]!) && parts.length > 1 && isSafeRelPath(bp);
+}
+
+/** Read named entries (small files) from a bundle without unpacking it; stops once all are found. */
+async function readEntries(bundle: string, names: string[], signal?: AbortSignal): Promise<Map<string, Buffer>> {
+  const out = new Map<string, Buffer>();
+  const stop = new AbortController();
+  const onAbort = () => stop.abort(signal!.reason);
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    await pipeline(
+      fs.createReadStream(bundle),
+      tar.t({
+        maxDecompressionRatio: 1e9,
+        onReadEntry: (e) => {
+          if (!names.includes(e.path)) return e.resume();
+          const chunks: Buffer[] = [];
+          e.on('data', (c: Buffer) => chunks.push(c));
+          e.on('end', () => {
+            out.set(e.path, Buffer.concat(chunks));
+            if (out.size === names.length) stop.abort();
+          });
+        },
+      }),
+      { signal: stop.signal },
+    );
+  } catch (e) {
+    if (!(stop.signal.aborted && out.size === names.length)) throw signal?.aborted ? signal.reason : e;
+  } finally {
+    signal?.removeEventListener('abort', onAbort);
+  }
+  return out;
+}
+
+/**
+ * Check a vault password without importing anything. Quick for bundles made by this version,
+ * which store the vault first. Rejects with VaultPasswordError when it is wrong.
+ */
+export async function checkVaultPassword(bundle: string, password: string, signal?: AbortSignal): Promise<void> {
+  const enc = (await readEntries(bundle, [VAULT_FILE], signal)).get(VAULT_FILE);
+  if (!enc) throw new Error('This bundle has no vault: it was exported without a vault password.');
+  await decryptVault(enc, password);
+}
+
+export interface VaultImportResult {
+  /** Files written on this computer. */
+  written: string[];
+  /** Bundle paths restored from the vault. */
+  fromVault: string[];
+  /** Copies of the files that were replaced, or null if none existed. */
+  backupDir: string | null;
+  backedUp: string[];
+  warnings: string[];
+}
+
+/**
+ * Put the keys, tokens and sign-ins from a bundle's vault in place, without importing anything
+ * else. Works with a full bundle (to add the keys after an import without the password) or a
+ * keys-only one from `agent-move vault export`. Paths inside are rewritten for this computer.
+ * Every file it replaces is copied to ~/.agent-move-backups/<time>-vault first.
+ */
+export async function importVault(
+  bundle: string,
+  loc: Locations,
+  opts: { password: string; maps?: Mapping[]; log?: (msg: string) => void; signal?: AbortSignal },
+): Promise<VaultImportResult> {
+  const entries = await readEntries(bundle, ['manifest.json', VAULT_FILE], opts.signal);
+  const mText = entries.get('manifest.json');
+  if (!mText) throw new Error('Not an agent-move bundle (manifest.json missing).');
+  const manifest = JSON.parse(mText.toString('utf8')) as Manifest;
+  const enc = entries.get(VAULT_FILE);
+  if (!manifest.vault || !enc) throw new Error('This bundle has no vault: it was exported without a vault password.');
+  const data = await decryptVault(enc, opts.password);
+  const rw = new PathRewriter(buildMappings(manifest, loc, opts.maps ?? []), currentStyle());
+  const backupDir = path.join(loc.home, '.agent-move-backups', `${timestamp()}-vault`);
+  const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-vault-'));
+  const result: VaultImportResult = { written: [], fromVault: [], backupDir: null, backedUp: [], warnings: [] };
+  const devCache = new Map<string, string>();
+  const info: BackupInfo = { createdAt: new Date().toISOString(), targets: [] };
+  try {
+    for (const [bp, b64] of Object.entries(data.files)) {
+      if (!isSafeBundlePath(bp)) continue;
+      const parts = bp.split('/');
+      let dest: string;
+      if (bp === 'claude/claude.json') dest = loc.claudeJson;
+      else if (parts[0] === 'claude' && parts[1] === 'config') dest = path.join(loc.claudeDir, ...parts.slice(2));
+      else if (parts[0] === 'codex') dest = path.join(loc.codexDir, ...parts.slice(1));
+      else if (parts[0] === 'dev') {
+        const d = parts.length > 2 ? await devDestination(parts[1]!, parts.slice(2).join('/'), loc.home, process.platform, devCache) : null;
+        if (!d) continue;
+        dest = d;
+      } else dest = path.join(loc.home, ...parts.slice(1));
+      // Every target is recorded in backup.json, so "agent-move undo" can put things back
+      // (a file that wasn't there before is moved aside on undo).
+      const name = `file-${info.targets.length + 1}`;
+      const existed = await exists(dest);
+      await fsp.mkdir(backupDir, { recursive: true });
+      if (existed) {
+        await fsp.copyFile(dest, path.join(backupDir, name));
+        result.backedUp.push(dest);
+      }
+      info.targets.push({ name, path: dest, existed });
+      await writeFile(path.join(backupDir, BACKUP_INFO), JSON.stringify(info, null, 2));
+      result.backupDir = backupDir;
+      const content = Buffer.from(b64, 'base64');
+      if (bp === 'claude/claude.json') {
+        const incoming = rw.rewriteJson(JSON.parse(content.toString('utf8')), true) as Record<string, unknown>;
+        let existing: Record<string, unknown> = {};
+        try {
+          existing = JSON.parse(await fsp.readFile(dest, 'utf8')) as Record<string, unknown>;
+        } catch {
+          /* none yet */
+        }
+        await writeFile(dest, JSON.stringify(mergeClaudeJson(existing, incoming, { takeLogin: manifest.vault.logins }), null, 2));
+      } else {
+        const tmp = path.join(work, ...parts);
+        await fsp.mkdir(path.dirname(tmp), { recursive: true });
+        await fsp.writeFile(tmp, content);
+        const w = parts[0] === 'dev' ? await writeDevFile(tmp, dest, parts[1]!, parts.slice(2).join('/'), rw) : await writeTransformed(tmp, dest, rw);
+        if (w) result.warnings.push(`${dest}: ${w}`);
+      }
+      result.written.push(dest);
+      result.fromVault.push(bp);
+      opts.log?.(`Restored ${dest}`);
+    }
+  } finally {
+    await removeQuietly(work);
+  }
+  return result;
 }

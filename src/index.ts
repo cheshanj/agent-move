@@ -8,6 +8,9 @@ export {
   unpack,
   readManifest,
   mergeClaudeJson,
+  importVault,
+  checkVaultPassword,
+  type VaultImportResult,
   type ImportOptions,
   type ImportPlan,
   type ImportResult,
@@ -24,3 +27,6 @@ export type { ProgressEvent, ProgressFn, ProgressPhase } from './progress.js';
 export { findRunningAgents, type RunningAgent } from './processes.js';
 export { AgentsRunningError, NotEnoughSpaceError } from './import.js';
 export { selfTest } from './selftest.js';
+export { encryptVault, decryptVault, generatePassword, checkPassword, VaultPasswordError, MIN_PASSWORD_LENGTH, type VaultData } from './vault.js';
+export type { LinkRecord, DevItemRecord } from './manifest.js';
+export { findDevSetup, scrubText, vscodeExtensions, DEV_LABELS, type DevSource, type DevItemId } from './devsetup.js';

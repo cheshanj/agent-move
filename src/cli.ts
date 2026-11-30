@@ -4,7 +4,8 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { exportBundle } from './export.js';
-import { importBundle, planImport, readManifest, type ImportPlan } from './import.js';
+import { importBundle, importVault, planImport, readManifest, type ImportPlan } from './import.js';
+import { MIN_PASSWORD_LENGTH, checkPassword, generatePassword } from './vault.js';
 import { resolveLocations, type LocationOverrides } from './locations.js';
 import { parseMapping, type Mapping } from './rewrite.js';
 import { VERSION } from './version.js';
@@ -14,16 +15,19 @@ import { AgentsRunningError } from './import.js';
 import { selfTest } from './selftest.js';
 
 const HELP = `agent-move ${VERSION}
-Move Claude Code and Codex CLI setup to a new computer. Login tokens are never included.
+Move Claude Code and Codex CLI setup to a new computer. Sign-ins and keys travel only
+in a password-protected vault (--vault); otherwise they are left out.
 
 Usage:
   agent-move                Open the agent-move window in your browser
   agent-move ui [--port N] [--no-open]
-  agent-move export [-o FILE] [--no-claude] [--no-codex] [--no-history] [--keep-secrets]
+  agent-move export [-o FILE] [--no-claude] [--no-codex] [--no-history] [--no-dev] [--vault]
   agent-move inspect FILE
   agent-move import FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
-                         [--no-claude] [--no-codex]
+                         [--no-claude] [--no-codex] [--no-dev] [--install-extensions]
   agent-move undo [BACKUP_DIR]
+  agent-move vault export [-o FILE] [--no-logins] [--secret-files]
+  agent-move vault import FILE [--map OLD=NEW ...]
 
 Commands:
   ui        Open the point-and-click app (the default with no command).
@@ -33,12 +37,27 @@ Commands:
   undo      Put back the files from before an import (latest backup by default).
             Current files are moved into the backup folder, not deleted.
 
+  vault     Move only your keys, tokens and sign-ins, locked with a password.
+
+Vault (keys and sign-ins locked with a password):
+  --vault             On export: lock keys, tokens and your Claude/Codex sign-ins in an
+                      encrypted vault inside the bundle (asks for a password). On import,
+                      you're asked for the password; leave it empty to skip the vault.
+  --generate-password Make a six-word password for the vault and show it once
+  --no-logins         Don't put the Claude Code and Codex sign-ins in the vault
+  --secret-files      Also put credential files (.npmrc, .env, creds.json...) in the vault
+  Set AGENT_MOVE_PASSWORD to give the password without being asked (for scripts).
+
 Options:
   -o, --out FILE      Bundle path (default: ./agent-move-<host>-<date>.agentmove.tgz)
   --no-history        Leave out conversation/session history (keeps settings, memory, skills)
   --keep-secrets      Keep API keys in MCP server settings (by default they are blanked)
   --no-claude         Skip Claude Code
   --no-codex          Skip Codex
+  --no-dev            Skip the developer setup: git config, SSH keys and config, npm/Yarn/pip
+                      settings, VS Code settings and extension list, shell and PowerShell
+                      profiles (included by default; private keys travel only in the vault)
+  --install-extensions On import: install the VS Code extensions with the "code" command
   --map OLD=NEW       Rewrite paths under OLD to NEW (repeatable). The old home folder
                       is always mapped to this computer's home folder.
   --dry-run           Show the plan without writing anything
@@ -71,6 +90,12 @@ async function main(argv: string[]): Promise<number> {
       'no-open': { type: 'boolean', default: false },
       port: { type: 'string' },
       'keep-secrets': { type: 'boolean', default: false },
+      vault: { type: 'boolean', default: false },
+      'no-dev': { type: 'boolean', default: false },
+      'install-extensions': { type: 'boolean', default: false },
+      'generate-password': { type: 'boolean', default: false },
+      'no-logins': { type: 'boolean', default: false },
+      'secret-files': { type: 'boolean', default: false },
       map: { type: 'string', multiple: true, default: [] },
       'dry-run': { type: 'boolean', default: false },
       yes: { type: 'boolean', short: 'y', default: false },
@@ -93,7 +118,8 @@ async function main(argv: string[]): Promise<number> {
     console.log(VERSION);
     return 0;
   }
-  const [cmd, file] = positionals;
+  const [cmd, sub, subFile] = positionals;
+  let file = sub;
   if (values.help) {
     console.log(HELP);
     return 0;
@@ -130,12 +156,15 @@ async function main(argv: string[]): Promise<number> {
       const out =
         values.out ??
         `agent-move-${os.hostname().replace(/[^A-Za-z0-9_-]/g, '')}-${new Date().toISOString().slice(0, 10)}.agentmove.tgz`;
+      const vault = values.vault || values['generate-password'] ? await newVaultPassword(values['generate-password']) : null;
       const res = await exportBundle(loc, {
         out: expandHome(out),
         claude: !values['no-claude'],
         codex: !values['no-codex'],
         history: !values['no-history'],
         keepSecrets: values['keep-secrets'],
+        dev: !values['no-dev'],
+        ...(vault ? { vault: { password: vault, logins: !values['no-logins'], secretFiles: values['secret-files'] } } : {}),
         log,
         signal: cancelOnCtrlC(),
       });
@@ -144,10 +173,19 @@ async function main(argv: string[]): Promise<number> {
       if (m.claude) console.log(`  Claude Code: ${m.claude.fileCount} files, ${m.claude.projects.length} projects`);
       if (m.codex) console.log(`  Codex:       ${m.codex.fileCount} files, ${m.codex.projects.length} trusted projects`);
       console.log(`  History:     ${m.includesHistory ? 'included' : 'left out'}`);
+      if (m.dev) {
+        for (const i of m.dev.items) {
+          const n = i.files.length + i.vaulted.length;
+          const ext = i.id === 'vscode' && m.dev.vscodeExtensions?.length ? `, ${m.dev.vscodeExtensions.length} extensions` : '';
+          console.log(`  Dev setup:   ${i.label}: ${n} file(s)${i.vaulted.length ? ` (${i.vaulted.length} in the vault)` : ''}${ext}`);
+        }
+      }
       console.log(`  Left out:    login tokens, caches and per-machine state (${res.skipped.length} items)`);
       for (const w of m.warnings) console.log(`  Warning:     ${w}`);
       for (const e of m.errors ?? []) console.log(`  Not read:    ${e.path} (${e.message})`);
-      if (m.strippedSecrets?.length) {
+      if (m.vault) {
+        console.log(`  Vault:       ${m.vault.files.length} file(s) with keys${m.vault.logins ? ' and sign-ins' : ''}, locked with your password`);
+      } else if (m.strippedSecrets?.length) {
         console.log(`  Secrets:     ${m.strippedSecrets.length} API key(s) or token(s) were left out. Re-enter them on the new computer:`);
         for (const p of m.strippedSecrets) console.log(`                 ${p}`);
       }
@@ -169,7 +207,16 @@ async function main(argv: string[]): Promise<number> {
     case 'import': {
       if (!file) throw new Error('Usage: agent-move import FILE [--map OLD=NEW]');
       const maps: Mapping[] = (values.map ?? []).map(parseMapping).map((m) => ({ from: m.from, to: path.resolve(expandHome(m.to)) }));
-      const opts = { maps, claude: !values['no-claude'], codex: !values['no-codex'], backup: !values['no-backup'], allowRunning: values.force, log };
+      const opts = {
+        maps,
+        claude: !values['no-claude'],
+        codex: !values['no-codex'],
+        dev: !values['no-dev'],
+        installExtensions: values['install-extensions'],
+        backup: !values['no-backup'],
+        allowRunning: values.force,
+        log,
+      };
       const preview = await importBundle(file, loc, { ...opts, dryRun: true });
       printPlan(preview.plan, true);
       if (values['dry-run']) {
@@ -186,9 +233,10 @@ async function main(argv: string[]): Promise<number> {
           return 1;
         }
       }
+      const vaultPassword = preview.plan.manifest.vault ? await askVaultPassword(preview.plan.manifest.vault.logins) : undefined;
       let res;
       try {
-        res = await importBundle(file, loc, { ...opts, dryRun: false, signal: cancelOnCtrlC() });
+        res = await importBundle(file, loc, { ...opts, dryRun: false, signal: cancelOnCtrlC(), ...(vaultPassword ? { vaultPassword } : {}) });
       } catch (e) {
         if (e instanceof AgentsRunningError) {
           for (const r of e.running) console.error(`  running: ${r.command} (pid ${r.pid})`);
@@ -197,17 +245,58 @@ async function main(argv: string[]): Promise<number> {
         throw e;
       }
       console.log(`\nDone. Wrote ${res.filesWritten} files.`);
+      if (res.extensionsInstalled?.length) console.log(`Installed ${res.extensionsInstalled.length} VS Code extension(s).`);
       for (const w of res.warnings) console.log(`Warning: ${w}`);
       if (res.backupDir && res.backedUp.length) console.log(`Previous files were backed up to ${res.backupDir}`);
-      if (res.plan.manifest.strippedSecrets?.length)
+      if (res.fromVault.length) console.log(`Restored ${res.fromVault.length} file(s) with keys${res.plan.manifest.vault?.logins ? ' and sign-ins' : ''} from the vault.`);
+      else if (res.plan.manifest.strippedSecrets?.length && !res.plan.manifest.vault)
         console.log(`Re-enter ${res.plan.manifest.strippedSecrets.length} API key(s) or token(s) that were left out of the bundle (see the export summary).`);
       const older = (await listBackups(loc)).filter((b) => b.dir !== res.backupDir);
       if (older.length)
         console.log(`Note: ${older.length} older backup(s) are in ${path.join(loc.home, '.agent-move-backups')}. Delete the ones you no longer need to free space.`);
-      console.log('\nNext: sign in again on this computer.');
-      if (res.plan.targets.claudeDir || res.plan.targets.claudeJson) console.log('  Claude Code: run `claude` and use /login');
-      if (res.plan.targets.codexDir) console.log('  Codex:       run `codex login`');
+      if (!(res.fromVault.length && res.plan.manifest.vault?.logins)) {
+        console.log('\nNext: sign in again on this computer.');
+        if (res.plan.targets.claudeDir || res.plan.targets.claudeJson) console.log('  Claude Code: run `claude` and use /login');
+        if (res.plan.targets.codexDir) console.log('  Codex:       run `codex login`');
+      }
       return 0;
+    }
+    case 'vault': {
+      if (sub === 'export') {
+        const out = values.out ?? `agent-move-keys-${os.hostname().replace(/[^A-Za-z0-9_-]/g, '')}-${new Date().toISOString().slice(0, 10)}.agentmove.tgz`;
+        const password = await newVaultPassword(values['generate-password']);
+        const res = await exportBundle(loc, {
+          out: expandHome(out),
+          claude: !values['no-claude'],
+          codex: !values['no-codex'],
+          history: false,
+          dev: !values['no-dev'],
+          vault: { password, logins: !values['no-logins'], secretFiles: values['secret-files'] },
+          vaultOnly: true,
+          log,
+          signal: cancelOnCtrlC(),
+        });
+        console.log(`\nWrote ${res.out}: ${res.manifest.vault?.files.length ?? 0} file(s) with keys${res.manifest.vault?.logins ? ' and sign-ins' : ''}, locked with your password.`);
+        console.log('On the other computer run: npx agent-move vault import <file>');
+        return 0;
+      }
+      if (sub === 'import') {
+        if (!subFile) throw new Error('Usage: agent-move vault import FILE');
+        file = subFile;
+        const maps: Mapping[] = (values.map ?? []).map(parseMapping).map((m) => ({ from: m.from, to: path.resolve(expandHome(m.to)) }));
+        const password = await askVaultPassword(true, true);
+        if (!password) throw new Error('A password is needed to open the vault.');
+        if (!values.force) {
+          const running = await findRunningAgents();
+          if (running.length) throw new Error('Close Claude Code and Codex first, so they don\'t overwrite the restored keys. (Or re-run with --force.)');
+        }
+        const r = await importVault(file, loc, { password, maps, log });
+        console.log(`\nRestored ${r.written.length} file(s) from the vault.`);
+        for (const w of r.warnings) console.log(`Warning: ${w}`);
+        if (r.backedUp.length) console.log(`The files they replaced are copied in ${r.backupDir}; "agent-move undo" puts them back.`);
+        return 0;
+      }
+      throw new Error('Usage: agent-move vault export | vault import FILE');
     }
     case 'undo': {
       const dir = file ? path.resolve(expandHome(file)) : (await listBackups(loc))[0]?.dir;
@@ -247,10 +336,14 @@ function printPlan(plan: ImportPlan, forImport: boolean): void {
   if (m.claude) console.log(`  Claude Code: ${m.claude.fileCount} files${m.claude.hasClaudeJson ? ' + .claude.json' : ''}`);
   if (m.codex) console.log(`  Codex:       ${m.codex.fileCount} files`);
   console.log(`  History:     ${m.includesHistory ? 'included' : 'not included'}`);
+  for (const i of m.dev?.items ?? []) console.log(`  Dev setup:   ${i.label} (${i.files.length + i.vaulted.length} file(s))`);
+  if (m.dev?.vscodeExtensions?.length) console.log(`  Dev setup:   ${m.dev.vscodeExtensions.length} VS Code extension(s)`);
   for (const w of m.warnings) console.log(`  Warning:     ${w}`);
   if (forImport) {
     console.log('\nWill write to:');
-    for (const t of Object.values(plan.targets)) console.log(`  ${t}`);
+    const t = plan.targets;
+    for (const p of [t.claudeDir, t.claudeJson, t.codexDir, ...(t.home ?? [])]) if (p) console.log(`  ${p}`);
+    for (const d of t.dev ?? []) console.log(`  ${d.dest}`);
   }
   if (plan.projects.length) {
     console.log('\nProject paths:');
@@ -297,4 +390,67 @@ function cancelOnCtrlC(): AbortSignal {
   process.once('SIGTERM', onSignal);
   ac.signal.addEventListener('abort', () => process.once('SIGINT', onSignal));
   return ac.signal;
+}
+
+/** Read a line without echoing it (for passwords). */
+async function askHidden(question: string): Promise<string> {
+  if (!process.stdin.isTTY) throw new Error('No terminal to ask for the vault password. Set AGENT_MOVE_PASSWORD instead.');
+  return new Promise((resolve) => {
+    process.stdout.write(question);
+    const stdin = process.stdin;
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.setEncoding('utf8');
+    let buf = '';
+    const onData = (ch: string) => {
+      for (const c of ch) {
+        if (c === '\r' || c === '\n') {
+          stdin.setRawMode(false);
+          stdin.pause();
+          stdin.off('data', onData);
+          process.stdout.write('\n');
+          return resolve(buf);
+        }
+        if (c === '\u0003') process.exit(130);
+        if (c === '\u007f' || c === '\b') buf = buf.slice(0, -1);
+        else buf += c;
+      }
+    };
+    stdin.on('data', onData);
+  });
+}
+
+/** A new vault password: generated, from AGENT_MOVE_PASSWORD, or typed twice. */
+async function newVaultPassword(generate: boolean): Promise<string> {
+  if (generate) {
+    const pw = generatePassword();
+    console.log(`\nVault password: ${pw}\nWrite it down now. It is shown only once and can't be recovered.\n`);
+    return pw;
+  }
+  const env = process.env.AGENT_MOVE_PASSWORD;
+  if (env) {
+    checkPassword(env);
+    return env;
+  }
+  for (;;) {
+    const a = await askHidden(`Vault password (at least ${MIN_PASSWORD_LENGTH} characters): `);
+    try {
+      checkPassword(a);
+    } catch (e) {
+      console.error((e as Error).message);
+      continue;
+    }
+    if ((await askHidden('Type it again: ')) === a) return a;
+    console.error("The passwords don't match. Try again.");
+  }
+}
+
+/** The password for an existing vault; empty means skip it. */
+async function askVaultPassword(logins: boolean, required = false): Promise<string | undefined> {
+  const env = process.env.AGENT_MOVE_PASSWORD;
+  if (env) return env;
+  if (!process.stdin.isTTY) return undefined;
+  const what = logins ? 'keys and sign-ins' : 'keys';
+  const pw = await askHidden(`This bundle has your ${what} locked in a vault. Password${required ? '' : ' (Enter to skip)'}: `);
+  return pw || undefined;
 }
