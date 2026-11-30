@@ -76,10 +76,10 @@ const S = {
   screen: 'home',
   state: null,
   error: null,
-  exp: { claude: true, codex: true, history: true, secrets: 'leave', password: '', password2: '', generated: false, logins: true, secretFiles: false, out: '' },
+  exp: { claude: true, codex: true, history: true, secrets: 'leave', password: '', password2: '', generated: false, logins: true, secretFiles: false, dev: true, out: '' },
   run: null,
   expResult: null,
-  imp: { file: '', label: '', isUpload: false, plan: null, rows: [], busy: false },
+  imp: { file: '', label: '', isUpload: false, plan: null, rows: [], busy: false, installExtensions: true },
   impResult: null,
   undo: null,
   info: null,
@@ -223,6 +223,7 @@ const views = {
         ${box('c-claude', e.claude, c.found, 'Claude Code', 'Settings, CLAUDE.md, skills, agents, hooks, MCP servers, project memory', `${plural(c.fileCount, 'file')} · ${plural(c.projectCount, 'project')}`)}
         ${box('c-codex', e.codex, x.found, 'Codex', 'config.toml, AGENTS.md, prompts, trusted projects', `${plural(x.fileCount, 'file')} · ${plural(x.projectCount, 'project')}`)}
         ${box('c-history', e.history, c.historyFileCount + x.historyFileCount > 0, 'Chat history', 'Past conversations and sessions, so you can resume them', mb(c.historyBytes + x.historyBytes))}
+        ${devBox(e)}
       </div>
       ${secretsPicker(e)}
       <div class="sizebar" role="img" aria-label="File size about ${mb(bytes)}">
@@ -233,7 +234,7 @@ const views = {
       <div class="travel">
         <div><span class="label">Travels in the file</span><ul>
           <li>${ic('settings')}Settings and MCP servers</li><li>${ic('skills')}Skills, agents and hooks</li><li>${ic('memory')}CLAUDE.md, AGENTS.md, memory</li>
-          <li>${ic('chat')}Chat history${e.history ? '' : ' <span class="muted">(off)</span>'}</li>${e.secrets === 'vault' ? `<li>${ic('key')}Keys${e.logins ? ' and sign-ins' : ''}, locked with your password</li>` : e.secrets === 'plain' ? `<li>${ic('key')}API keys and tokens, readable</li>` : ''}</ul></div>
+          <li>${ic('chat')}Chat history${e.history ? '' : ' <span class="muted">(off)</span>'}</li>${e.dev && S.state.devSetup?.length ? `<li>${ic('laptop')}Git, SSH, VS Code and shell setup</li>` : ''}${e.secrets === 'vault' ? `<li>${ic('key')}Keys${e.logins ? ' and sign-ins' : ''}, locked with your password</li>` : e.secrets === 'plain' ? `<li>${ic('key')}API keys and tokens, readable</li>` : ''}</ul></div>
         <div class="stay"><span class="label">Stays on this computer</span><ul>
           ${e.secrets === 'vault' && e.logins ? '' : `<li>${ic('key')}Sign-ins</li>`}${e.secrets === 'leave' ? `<li>${ic('key')}API keys and tokens</li>` : ''}<li>${ic('cache')}Caches and logs</li><li>${ic('laptop')}Per-machine state</li></ul></div>
       </div>
@@ -292,13 +293,16 @@ const views = {
     const m = plan.manifest;
     const rows = S.imp.rows;
     const found = rows.filter((r) => r.exists).length;
-    const writes = Object.values(plan.targets).map((t) => tilde(t)).join(', ');
+    const t = plan.targets;
+    const devCount = t.dev?.length || 0;
+    const writes = [t.claudeDir, t.claudeJson, t.codexDir, ...(t.home || [])].filter(Boolean).map((p) => tilde(p)).join(', ') + (devCount ? `${t.claudeDir || t.codexDir ? ', ' : ''}${plural(devCount, 'developer setup file')}` : '');
+    const ext = m.dev?.vscodeExtensions?.length || 0;
     const files = (m.claude?.fileCount || 0) + (m.codex?.fileCount || 0);
     return `
       <header><h2>${rows.length ? 'Check where your projects live here' : 'Check and import'}</h2><p>${rows.length ? 'Paths from your old computer are rewritten so history and settings point at the right folders. Edit any folder that lives somewhere else here.' : 'This file has no project folders to rewrite.'}</p></header>
       <dl class="facts">
         <dt>From</dt><dd>${esc(OS[m.source.platform] || m.source.platform)} · <span class="mono">${esc(m.source.home)}</span> · ${esc(when(m.createdAt))}</dd>
-        <dt>Contains</dt><dd>${[m.claude && `Claude Code (${plural(m.claude.fileCount, 'file')})`, m.codex && `Codex (${plural(m.codex.fileCount, 'file')})`, m.includesHistory ? 'chat history' : 'no chat history'].filter(Boolean).join(', ')}</dd>
+        <dt>Contains</dt><dd>${[m.claude && `Claude Code (${plural(m.claude.fileCount, 'file')})`, m.codex && `Codex (${plural(m.codex.fileCount, 'file')})`, m.includesHistory ? 'chat history' : 'no chat history', m.dev?.items.length && `developer setup (${m.dev.items.map((i) => esc(i.label)).join(', ')})`].filter(Boolean).join(', ')}</dd>
         <dt>Writes to</dt><dd class="mono">${esc(writes)}</dd>
       </dl>
       ${rows.length ? `
@@ -319,6 +323,7 @@ const views = {
       ${m.warnings.length ? `<div class="note warn">${ic('alert')}<span><b>From the old computer:</b><ul>${m.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
       ${m.errors?.length ? `<div class="note warn">${ic('alert')}<span><b>This file is incomplete.</b> The old computer couldn't read ${plural(m.errors.length, 'file')}, so ${m.errors.length === 1 ? 'it isn\u2019t' : 'they aren\u2019t'} included.</span></div>` : ''}
       ${plan.invalidNames?.length ? `<div class="note warn">${ic('alert')}<span><b>${plural(plan.invalidNames.length, 'file')} can't be created on this computer and will be skipped.</b><ul class="left-out">${plan.invalidNames.map((x) => `<li>${esc(x.path)}: ${esc(x.problem)}</li>`).join('')}</ul></span></div>` : ''}
+      ${ext ? `<div class="rows"><label class="pick"><input type="checkbox" id="c-ext" ${S.imp.installExtensions ? 'checked' : ''}><span class="t"><b>Install ${plural(ext, 'VS Code extension')}</b><span>Uses the VS Code "code" command. If VS Code isn't installed yet, you get the command to run later.</span></span><span></span></label></div>` : ''}
       ${m.vault ? vaultUnlock(m.vault) : secretsNote(m.strippedSecrets, 'review')}
       ${runningNote(S.imp.running, true)}
       ${needNote(plan, S.imp.freeBytes)}
@@ -353,6 +358,7 @@ const views = {
       ${flowDiagram('new')}
       ${signedIn ? '' : `<div class="signin">${signins.join('')}</div>`}
       ${unlocked ? `<div class="note ok">${ic('key')}<span><b>Unlocked the vault:</b> ${plural(r.fromVault.length, 'file')} with keys${mv?.logins ? ' and sign-ins' : ''} put back.</span></div>` : mv ? vaultNote(mv, 'skipped') : secretsNote(r.plan.manifest.strippedSecrets, 'done')}
+      ${r.extensionsInstalled?.length ? `<div class="note ok">${ic('check')}<span>Installed ${plural(r.extensionsInstalled.length, 'VS Code extension')}.</span></div>` : ''}
       ${r.warnings?.length ? `<div class="note warn">${ic('alert')}<span><b>Worth knowing:</b><ul>${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
       <dl class="facts"><dt>Written</dt><dd>${plural(r.filesWritten, 'file')}${rewritten ? `, ${plural(rewritten, 'project path')} rewritten` : ''}</dd>${r.backupDir && r.backedUp?.length ? `<dt>Backup</dt><dd class="mono">${esc(tilde(r.backupDir))}</dd>` : `<dt>Backup</dt><dd>Nothing to back up. This computer had no earlier setup.</dd>`}</dl>
       ${S.undo?.done ? `<div class="note ok">${ic('undo')}<span><b>Import undone.</b> The files that were there before are back. What the import wrote is kept in <span class="mono">${esc(tilde(S.undo.done.setAsideDir))}</span>.</span></div>` : ''}
@@ -405,6 +411,20 @@ function pwHint(e) {
 }
 
 /** Keys and sign-ins: leave out, lock in a vault, or copy readable. */
+/** The developer setup row on the export screen: git, SSH, package managers, VS Code, shell profiles. */
+function devBox(e) {
+  const items = S.state.devSetup || [];
+  if (!items.length) return '';
+  const files = items.reduce((a, d) => a + d.files + d.keys, 0);
+  const keys = items.reduce((a, d) => a + d.keys, 0);
+  const ext = items.reduce((a, d) => a + d.extensions, 0);
+  const one = keys === 1;
+  const keyNote = keys ? ` ${plural(keys, 'private key or credential file')} ${e.secrets === 'vault' ? (one ? 'goes' : 'go') + ' into the vault' : e.secrets === 'plain' ? (one ? 'travels' : 'travel') + ' readable' : (one ? 'needs' : 'need') + ' a vault to come along'}.` : '';
+  return `
+      <label class="pick"><input type="checkbox" id="c-dev" ${e.dev ? 'checked' : ''}>
+        <span class="t"><b>Developer setup</b><span>${esc(items.map((d, i) => (i ? d.label.replace(/^Shell/, 'shell') : d.label)).join(', '))}.${esc(keyNote)}</span></span><span class="num">${plural(files, 'file')}${ext ? ` · ${plural(ext, 'extension')}` : ''}</span></label>`;
+}
+
 function secretsPicker(e) {
   const radio = (v, title, desc) => `
     <label class="pick"><input type="radio" name="secrets" value="${v}" ${e.secrets === v ? 'checked' : ''}>
@@ -515,7 +535,7 @@ async function doExport() {
   try {
     const e = S.exp;
     const { job, out } = await api('/api/export', {
-      claude: e.claude, codex: e.codex, history: e.history, out: e.out,
+      claude: e.claude, codex: e.codex, history: e.history, dev: e.dev, out: e.out,
       secrets: e.secrets, ...(e.secrets === 'vault' ? { password: e.password, logins: e.logins, secretFiles: e.secretFiles } : {}),
     });
     if (out) S.exp.out = out;
@@ -543,7 +563,7 @@ function rowsFromPlan(plan) {
 }
 
 async function openBundle(file, label, isUpload) {
-  S.imp = { file, label, isUpload, plan: null, rows: [], busy: true };
+  S.imp = { file, label, isUpload, plan: null, rows: [], busy: true, installExtensions: true };
   S.error = null;
   render();
   try {
@@ -607,7 +627,7 @@ async function doImport(allowRunning = false) {
   const maps = S.imp.rows.filter((r) => r.to.trim() && r.to.trim() !== r.planned).map((r) => ({ from: r.from, to: r.to.trim() }));
   try {
     const vaultPassword = S.imp.vaultPassword || undefined;
-    const { job } = await api('/api/import', { file: S.imp.file, maps, allowRunning, ...(vaultPassword ? { vaultPassword } : {}) });
+    const { job } = await api('/api/import', { file: S.imp.file, maps, allowRunning, installExtensions: !!S.imp.installExtensions, ...(vaultPassword ? { vaultPassword } : {}) });
     S.run = { last: null, job };
     go('importRun');
     S.impResult = await follow(job, onProgress);
@@ -747,6 +767,8 @@ document.addEventListener('change', (e) => {
   else if (e.target.name === 'secrets') S.exp.secrets = e.target.value;
   else if (id === 'c-logins') S.exp.logins = e.target.checked;
   else if (id === 'c-secretfiles') S.exp.secretFiles = e.target.checked;
+  else if (id === 'c-dev') S.exp.dev = e.target.checked;
+  else if (id === 'c-ext') S.imp.installExtensions = e.target.checked;
   else if (id === 'picker') return uploadAndOpen(e.target.files?.[0]);
   else return;
   S.exp.out = $('#out')?.value ?? S.exp.out;

@@ -8,7 +8,8 @@ import { copyFile, exists, findCwdInJsonl, sha256File, sizeOf, walk, writeFile, 
 import { snapshotDb } from './sqlite.js';
 import { findRunningAgents } from './processes.js';
 import type { Locations } from './locations.js';
-import { FORMAT_VERSION, type BundleFile, type ClaudeProject, type LinkRecord, type Manifest } from './manifest.js';
+import { FORMAT_VERSION, type BundleFile, type ClaudeProject, type DevItemRecord, type LinkRecord, type Manifest } from './manifest.js';
+import { DEV_LABELS, findDevSetup, scrubText } from './devsetup.js';
 import { currentStyle } from './rewrite.js';
 import {
   CLAUDE_EXCLUDE_TOP,
@@ -51,6 +52,12 @@ export interface ExportOptions {
    * .npmrc, .env or creds.json found in the tool folders. Can't be combined with keepSecrets.
    */
   vault?: { password: string; logins?: boolean; secretFiles?: boolean };
+  /**
+   * Also take the developer setup around the agents: git config, SSH keys and config, npm/Yarn/pip
+   * settings, VS Code settings and extension list, shell and PowerShell profiles. Private keys and
+   * credential files go only into the vault (left out without one); keys in text files are blanked.
+   */
+  dev?: boolean;
   /** With `vault`: write only the vault (keys, tokens, sign-ins), no settings or history. Small and quick. */
   vaultOnly?: boolean;
 }
@@ -251,6 +258,63 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         for (const f of copied) await scrubJson(f.rel, destRoot, label);
       }
       manifest.home = { roots, fileCount };
+    }
+
+    // ---- Developer setup ----
+    if (opts.dev) {
+      const items: DevItemRecord[] = [];
+      let extensions: string[] = [];
+      for (const src of await findDevSetup(loc.home)) {
+        signal?.throwIfAborted();
+        const rec: DevItemRecord = { id: src.id, label: DEV_LABELS[src.id], root: src.root, files: [], vaulted: [], blanked: [] };
+        const label = src.root === loc.home ? '~' : src.root;
+        log(`Collecting ${rec.label}`);
+        for (const f of src.files) {
+          const bp = `dev/${src.id}/${f.rel}`;
+          let content: Buffer;
+          try {
+            content = await fsp.readFile(f.abs);
+          } catch (e) {
+            errors.push({ path: f.abs, message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
+            continue;
+          }
+          if (f.vaultOnly) {
+            if (opts.vault) {
+              vaultFiles.set(bp, content);
+              rec.vaulted.push(f.rel);
+            } else if (opts.keepSecrets) {
+              // Plain text was chosen on purpose: the key travels readable, with a warning.
+              await writeBuf(path.join(stage, ...bp.split('/')), content);
+              rec.files.push(f.rel);
+              warnings.push(`${label}/${f.rel} (a private key or credential file) was kept in plain text.`);
+            } else skipped.push(`dev: ${label}/${f.rel} (private key or credential file; use a vault to move it)`);
+            continue;
+          }
+          const dest = path.join(stage, ...bp.split('/'));
+          await writeBuf(dest, content);
+          rec.files.push(f.rel);
+          if (/\.json$/i.test(f.rel)) {
+            const before = stripped.length;
+            await scrubJson(f.rel, path.join(stage, 'dev', src.id), label);
+            if (stripped.length > before) rec.blanked.push(f.rel);
+          } else if (!content.includes(0)) {
+            const text = content.toString('utf8');
+            const r = scrubText(text);
+            if (!r.stripped.length) continue;
+            if (opts.keepSecrets) {
+              warnings.push(`${label}/${f.rel} contains secret-looking values that were kept: ${[...new Set(r.stripped)].join(', ')}`);
+              continue;
+            }
+            if (opts.vault) vaultFiles.set(bp, content);
+            await writeFile(dest, r.text);
+            rec.blanked.push(f.rel);
+            stripped.push(...[...new Set(r.stripped)].map((k) => `${label}/${f.rel} ${k}`));
+          }
+        }
+        if (src.extensions?.length) extensions = src.extensions;
+        if (rec.files.length || rec.vaulted.length || (src.id === 'vscode' && extensions.length)) items.push(rec);
+      }
+      if (items.length) manifest.dev = { items, ...(extensions.length ? { vscodeExtensions: extensions } : {}) };
     }
 
     if (!manifest.claude && !manifest.codex) {
@@ -517,6 +581,11 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     }
     stripped.push(...hits.map((h) => `${where} ${h}`));
   }
+}
+
+async function writeBuf(dest: string, data: Buffer): Promise<void> {
+  await fsp.mkdir(path.dirname(dest), { recursive: true });
+  await fsp.writeFile(dest, data);
 }
 
 /**

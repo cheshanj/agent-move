@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detect } from '../detect.js';
+import { DEV_LABELS, findDevSetup } from '../devsetup.js';
 import { exportBundle } from '../export.js';
 import { AgentsRunningError, NotEnoughSpaceError, checkVaultPassword, importBundle } from '../import.js';
 import { VaultPasswordError, checkPassword, generatePassword } from '../vault.js';
@@ -279,6 +280,13 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       home: loc.home,
       locations: loc,
       detect: await detect(loc),
+      devSetup: (await findDevSetup(loc.home)).map((d) => ({
+        id: d.id,
+        label: DEV_LABELS[d.id],
+        files: d.files.filter((f) => !f.vaultOnly).length,
+        keys: d.files.filter((f) => f.vaultOnly).length,
+        extensions: d.extensions?.length ?? 0,
+      })),
       defaultOut: await uniquePath(path.join(defaultOutDir, defaultBundleName())),
       freeBytes: await freeBytes(defaultOutDir),
       bundles: await findBundles([downloads, process.cwd(), loc.home, path.join(loc.home, 'Desktop')]),
@@ -296,6 +304,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const codex = bool(b.codex, true);
       if (!claude && !codex) throw new HttpError(400, 'Pick Claude Code, Codex or both.');
       const history = bool(b.history, true);
+      const dev = bool(b.dev, true);
       // Keys and sign-ins: left out (default), locked in a password vault, or copied as plain text.
       const secrets = b.secrets === 'vault' || b.secrets === 'plain' ? b.secrets : bool(b.keepSecrets, false) ? 'plain' : 'leave';
       const keepSecrets = secrets === 'plain';
@@ -313,7 +322,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
         out,
         job: startJob(async (onProgress, signal) => {
           await fsp.mkdir(path.dirname(out), { recursive: true });
-          const res = await exportBundle(loc, { out, claude, codex, history, keepSecrets, ...(vault ? { vault } : {}), onProgress, signal, log });
+          const res = await exportBundle(loc, { out, claude, codex, history, keepSecrets, dev, ...(vault ? { vault } : {}), onProgress, signal, log });
           const st = await fsp.stat(res.out);
           return { out: res.out, bytes: st.size, manifest: res.manifest, skipped: res.skipped };
         }),
@@ -342,6 +351,8 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const claude = bool(b.claude, true);
       const codex = bool(b.codex, true);
       const allowRunning = bool(b.allowRunning, false);
+      const dev = bool(b.dev, true);
+      const installExtensions = bool(b.installExtensions, false);
       const vaultPassword = typeof b.vaultPassword === 'string' && b.vaultPassword ? b.vaultPassword : undefined;
       // Check the password up front (the vault is stored first, so this is quick).
       if (vaultPassword) {
@@ -353,8 +364,8 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       }
       return {
         job: startJob(async (onProgress, signal) => {
-          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, allowRunning, onProgress, signal, log, ...(vaultPassword ? { vaultPassword } : {}) });
-          return { backupDir: res.backupDir, backedUp: res.backedUp, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings, fromVault: res.fromVault };
+          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, dev, installExtensions, allowRunning, onProgress, signal, log, ...(vaultPassword ? { vaultPassword } : {}) });
+          return { backupDir: res.backupDir, backedUp: res.backedUp, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings, fromVault: res.fromVault, extensionsInstalled: res.extensionsInstalled ?? [] };
         }),
       };
     },

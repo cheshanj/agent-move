@@ -57,6 +57,25 @@ Codex's SQLite databases are copied as a consistent snapshot (Node.js 22.5+), ev
 
 API keys and tokens are blanked by default and listed, so you can re-enter them. That covers MCP server settings in `~/.claude.json`, `settings.json`, `.mcp.json` and Codex `config.toml` (secret-looking `env` values and headers, values after flags such as `--api-key` in `args`, URL passwords and key-like query values, and anything that looks like a token), `env` tokens such as `ANTHROPIC_AUTH_TOKEN` in `settings.json`, and Codex `[model_providers.*]` bearer tokens. `${VAR}` placeholders are kept; if the new computer already has a value for the same server, it is kept. To carry them over, use the vault (below). `--keep-secrets` still exists and keeps them in plain text, which is not recommended.
 
+## Developer setup
+
+Export also takes the setup around the agents, so a new laptop is ready to work (`--no-dev` to skip):
+
+| Item | Files | Private parts (vault only) |
+|------|-------|---------------------------|
+| Git | `~/.gitconfig`, `~/.gitignore_global`, `~/.config/git/*` | `~/.git-credentials` |
+| SSH | `~/.ssh/config`, `known_hosts`, `*.pub` | private keys (`id_*`, anything with a `PRIVATE KEY` block) |
+| npm, Yarn, pip, Cargo | `~/.npmrc`, `~/.yarnrc(.yml)`, `~/.pypirc`, `pip.conf`, `~/.cargo/config.toml` | `~/.cargo/credentials.toml`; tokens inside the others |
+| VS Code | `settings.json`, `keybindings.json`, `tasks.json`, `mcp.json`, snippets, profiles, and the extension list | keys inside the JSON files |
+| Shell | `.bashrc`, `.zshrc`, `.profile`, fish, `.tmux.conf`, `.vimrc`, starship | `export NAME=token` lines |
+| PowerShell | profiles in Documents (OneDrive too) or `~/.config/powershell` | `$env:NAME = "token"` lines |
+
+Keys inside these files are blanked in the readable copy and kept whole in the vault. Without a vault,
+private keys stay behind, and a copy with blanked keys never replaces a working file on the new
+computer. Paths in the files are rewritten, `known_hosts` and `authorized_keys` are merged rather than
+replaced, and SSH files get owner-only permissions. Add `--install-extensions` on import (or tick the box
+in the app) to install the VS Code extensions with the `code` command; otherwise the command to run is printed.
+
 ## The vault
 
 The vault keeps your API keys, tokens and sign-ins in the bundle, encrypted with a password
@@ -121,10 +140,11 @@ The import preview lists every project and flags paths that don't exist on the n
 ## Commands
 
 ```
-agent-move export  [-o FILE] [--no-claude] [--no-codex] [--no-history]
+agent-move export  [-o FILE] [--no-claude] [--no-codex] [--no-history] [--no-dev]
                    [--vault [--generate-password] [--no-logins] [--secret-files]]
 agent-move inspect FILE
 agent-move import  FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup] [--no-claude] [--no-codex]
+                   [--no-dev] [--install-extensions]
 agent-move vault export [-o FILE] [--generate-password] [--no-logins] [--secret-files]
 agent-move vault import FILE      # unlock only the keys and sign-ins
 agent-move undo    [BACKUP_DIR]   # put back what was there before the last import

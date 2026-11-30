@@ -21,10 +21,10 @@ in a password-protected vault (--vault); otherwise they are left out.
 Usage:
   agent-move                Open the agent-move window in your browser
   agent-move ui [--port N] [--no-open]
-  agent-move export [-o FILE] [--no-claude] [--no-codex] [--no-history] [--keep-secrets]
+  agent-move export [-o FILE] [--no-claude] [--no-codex] [--no-history] [--no-dev] [--vault]
   agent-move inspect FILE
   agent-move import FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
-                         [--no-claude] [--no-codex]
+                         [--no-claude] [--no-codex] [--no-dev] [--install-extensions]
   agent-move undo [BACKUP_DIR]
   agent-move vault export [-o FILE] [--no-logins] [--secret-files]
   agent-move vault import FILE [--map OLD=NEW ...]
@@ -54,6 +54,10 @@ Options:
   --keep-secrets      Keep API keys in MCP server settings (by default they are blanked)
   --no-claude         Skip Claude Code
   --no-codex          Skip Codex
+  --no-dev            Skip the developer setup: git config, SSH keys and config, npm/Yarn/pip
+                      settings, VS Code settings and extension list, shell and PowerShell
+                      profiles (included by default; private keys travel only in the vault)
+  --install-extensions On import: install the VS Code extensions with the "code" command
   --map OLD=NEW       Rewrite paths under OLD to NEW (repeatable). The old home folder
                       is always mapped to this computer's home folder.
   --dry-run           Show the plan without writing anything
@@ -87,6 +91,8 @@ async function main(argv: string[]): Promise<number> {
       port: { type: 'string' },
       'keep-secrets': { type: 'boolean', default: false },
       vault: { type: 'boolean', default: false },
+      'no-dev': { type: 'boolean', default: false },
+      'install-extensions': { type: 'boolean', default: false },
       'generate-password': { type: 'boolean', default: false },
       'no-logins': { type: 'boolean', default: false },
       'secret-files': { type: 'boolean', default: false },
@@ -157,6 +163,7 @@ async function main(argv: string[]): Promise<number> {
         codex: !values['no-codex'],
         history: !values['no-history'],
         keepSecrets: values['keep-secrets'],
+        dev: !values['no-dev'],
         ...(vault ? { vault: { password: vault, logins: !values['no-logins'], secretFiles: values['secret-files'] } } : {}),
         log,
         signal: cancelOnCtrlC(),
@@ -166,6 +173,13 @@ async function main(argv: string[]): Promise<number> {
       if (m.claude) console.log(`  Claude Code: ${m.claude.fileCount} files, ${m.claude.projects.length} projects`);
       if (m.codex) console.log(`  Codex:       ${m.codex.fileCount} files, ${m.codex.projects.length} trusted projects`);
       console.log(`  History:     ${m.includesHistory ? 'included' : 'left out'}`);
+      if (m.dev) {
+        for (const i of m.dev.items) {
+          const n = i.files.length + i.vaulted.length;
+          const ext = i.id === 'vscode' && m.dev.vscodeExtensions?.length ? `, ${m.dev.vscodeExtensions.length} extensions` : '';
+          console.log(`  Dev setup:   ${i.label}: ${n} file(s)${i.vaulted.length ? ` (${i.vaulted.length} in the vault)` : ''}${ext}`);
+        }
+      }
       console.log(`  Left out:    login tokens, caches and per-machine state (${res.skipped.length} items)`);
       for (const w of m.warnings) console.log(`  Warning:     ${w}`);
       for (const e of m.errors ?? []) console.log(`  Not read:    ${e.path} (${e.message})`);
@@ -193,7 +207,16 @@ async function main(argv: string[]): Promise<number> {
     case 'import': {
       if (!file) throw new Error('Usage: agent-move import FILE [--map OLD=NEW]');
       const maps: Mapping[] = (values.map ?? []).map(parseMapping).map((m) => ({ from: m.from, to: path.resolve(expandHome(m.to)) }));
-      const opts = { maps, claude: !values['no-claude'], codex: !values['no-codex'], backup: !values['no-backup'], allowRunning: values.force, log };
+      const opts = {
+        maps,
+        claude: !values['no-claude'],
+        codex: !values['no-codex'],
+        dev: !values['no-dev'],
+        installExtensions: values['install-extensions'],
+        backup: !values['no-backup'],
+        allowRunning: values.force,
+        log,
+      };
       const preview = await importBundle(file, loc, { ...opts, dryRun: true });
       printPlan(preview.plan, true);
       if (values['dry-run']) {
@@ -222,6 +245,7 @@ async function main(argv: string[]): Promise<number> {
         throw e;
       }
       console.log(`\nDone. Wrote ${res.filesWritten} files.`);
+      if (res.extensionsInstalled?.length) console.log(`Installed ${res.extensionsInstalled.length} VS Code extension(s).`);
       for (const w of res.warnings) console.log(`Warning: ${w}`);
       if (res.backupDir && res.backedUp.length) console.log(`Previous files were backed up to ${res.backupDir}`);
       if (res.fromVault.length) console.log(`Restored ${res.fromVault.length} file(s) with keys${res.plan.manifest.vault?.logins ? ' and sign-ins' : ''} from the vault.`);
@@ -246,6 +270,7 @@ async function main(argv: string[]): Promise<number> {
           claude: !values['no-claude'],
           codex: !values['no-codex'],
           history: false,
+          dev: !values['no-dev'],
           vault: { password, logins: !values['no-logins'], secretFiles: values['secret-files'] },
           vaultOnly: true,
           log,
@@ -311,10 +336,14 @@ function printPlan(plan: ImportPlan, forImport: boolean): void {
   if (m.claude) console.log(`  Claude Code: ${m.claude.fileCount} files${m.claude.hasClaudeJson ? ' + .claude.json' : ''}`);
   if (m.codex) console.log(`  Codex:       ${m.codex.fileCount} files`);
   console.log(`  History:     ${m.includesHistory ? 'included' : 'not included'}`);
+  for (const i of m.dev?.items ?? []) console.log(`  Dev setup:   ${i.label} (${i.files.length + i.vaulted.length} file(s))`);
+  if (m.dev?.vscodeExtensions?.length) console.log(`  Dev setup:   ${m.dev.vscodeExtensions.length} VS Code extension(s)`);
   for (const w of m.warnings) console.log(`  Warning:     ${w}`);
   if (forImport) {
     console.log('\nWill write to:');
-    for (const t of Object.values(plan.targets)) console.log(`  ${t}`);
+    const t = plan.targets;
+    for (const p of [t.claudeDir, t.claudeJson, t.codexDir, ...(t.home ?? [])]) if (p) console.log(`  ${p}`);
+    for (const d of t.dev ?? []) console.log(`  ${d.dest}`);
   }
   if (plan.projects.length) {
     console.log('\nProject paths:');

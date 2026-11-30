@@ -27,6 +27,7 @@ import {
   CLAUDE_LOGIN_KEYS,
 } from './rules.js';
 import { VAULT_FILE, decryptVault } from './vault.js';
+import { devDestination, installVscodeExtensions, isMergedDevFile, mergeLines } from './devsetup.js';
 import { throttle, type ProgressFn } from './progress.js';
 
 export interface ImportOptions {
@@ -47,6 +48,10 @@ export interface ImportOptions {
    * Without it, the vault is left closed and those values stay blank.
    */
   vaultPassword?: string;
+  /** Restore the bundle's developer setup (git, SSH, VS Code, shell profiles...). Default: true. */
+  dev?: boolean;
+  /** Install the bundle's VS Code extensions with the `code` command, if it is there. Default: false. */
+  installExtensions?: boolean;
 }
 
 export class AgentsRunningError extends Error {
@@ -70,7 +75,15 @@ export interface ImportPlan {
   projects: ProjectPlan[];
   /** Claude history folders whose original path is unknown; copied under their old name. */
   unknownClaudeProjects: string[];
-  targets: { claudeDir?: string; claudeJson?: string; codexDir?: string; /** Linked folders restored under the home folder. */ home?: string[] };
+  targets: {
+    claudeDir?: string;
+    claudeJson?: string;
+    codexDir?: string;
+    /** Linked folders restored under the home folder. */
+    home?: string[];
+    /** Developer-setup files written on this computer (bundle path -> destination). */
+    dev?: { bundlePath: string; dest: string; item: string; rel: string }[];
+  };
   /** Bundle files that can't be created on this OS (e.g. CON, trailing dot on Windows); they are skipped. */
   invalidNames: { path: string; problem: string }[];
   /** Up-front sizes for a free-space check. */
@@ -87,6 +100,8 @@ export interface ImportResult {
   backedUp: string[];
   /** Files restored from the vault (bundle paths); empty when there was no vault or no password. */
   fromVault: string[];
+  /** VS Code extensions installed with the `code` command. */
+  extensionsInstalled?: string[];
 }
 
 /** Unpack a bundle into a temporary folder and verify its checksums. Caller removes the folder. */
@@ -175,7 +190,7 @@ export function buildMappings(manifest: Manifest, loc: Locations, userMaps: Mapp
   ];
 }
 
-export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<ImportOptions, 'maps' | 'claude' | 'codex'>): Promise<ImportPlan> {
+export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<ImportOptions, 'maps' | 'claude' | 'codex' | 'dev'>): Promise<ImportPlan> {
   const mappings = buildMappings(manifest, loc, opts.maps);
   const rw = new PathRewriter(mappings, currentStyle());
   const projects: ProjectPlan[] = [];
@@ -206,15 +221,30 @@ export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<
   const linkTools = new Set((manifest.links ?? []).map((l) => l.tool));
   const withHome = !!manifest.home?.roots.length && ((opts.claude && linkTools.has('claude')) || (opts.codex && linkTools.has('codex')));
   const homeTargets = withHome ? manifest.home!.roots.map((r) => path.join(loc.home, ...r.split('/'))) : [];
+  // Developer setup: every file the bundle has for it, readable or in the vault.
+  const dev: NonNullable<ImportPlan['targets']['dev']> = [];
+  if (opts.dev !== false && manifest.dev) {
+    const cache = new Map<string, string>();
+    for (const item of manifest.dev.items) {
+      for (const rel of [...item.files, ...item.vaulted]) {
+        const dest = await devDestination(item.id, rel, loc.home, process.platform, cache);
+        if (dest) dev.push({ bundlePath: `dev/${item.id}/${rel}`, dest, item: item.id, rel });
+      }
+    }
+  }
   const files = (manifest.files ?? []).filter(
     (f) =>
-      (opts.claude && f.path.startsWith('claude/')) || (opts.codex && f.path.startsWith('codex/')) || (withHome && f.path.startsWith('home/')),
+      (opts.claude && f.path.startsWith('claude/')) ||
+      (opts.codex && f.path.startsWith('codex/')) ||
+      (withHome && f.path.startsWith('home/')) ||
+      (dev.length > 0 && f.path.startsWith('dev/')),
   );
   const writeBytes = files.reduce((a, f) => a + f.size, 0);
   let backupBytes = 0;
   if (opts.claude && manifest.claude) backupBytes += (await sizeOf(loc.claudeDir)) + (await sizeOf(loc.claudeJson));
   if (opts.codex && manifest.codex) backupBytes += await sizeOf(loc.codexDir);
   for (const t of homeTargets) backupBytes += await sizeOf(t);
+  for (const d of dev) backupBytes += await sizeOf(d.dest);
   return {
     manifest,
     mappings,
@@ -227,6 +257,7 @@ export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<
       ...(opts.claude && manifest.claude?.hasClaudeJson ? { claudeJson: loc.claudeJson } : {}),
       ...(opts.codex && manifest.codex ? { codexDir: loc.codexDir } : {}),
       ...(homeTargets.length ? { home: homeTargets } : {}),
+      ...(dev.length ? { dev } : {}),
     },
   };
 }
@@ -416,13 +447,47 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       }
     }
 
+    // ---- Developer setup ----
+    let extensionsInstalled: string[] | undefined;
+    if (plan.targets.dev?.length) {
+      const items = new Map(manifest.dev!.items.map((i) => [i.id, i]));
+      log(`Writing ${plan.targets.dev.length} developer setup file(s)`);
+      for (const d of plan.targets.dev) {
+        signal?.throwIfAborted();
+        const src = path.join(dir, ...d.bundlePath.split('/'));
+        if (invalid.has(d.bundlePath) || !(await exists(src))) continue;
+        const item = items.get(d.item)!;
+        const fromTheVault = vaultPaths.has(d.bundlePath);
+        // Private keys and credential files come only from the vault (or were kept in plain text on purpose).
+        if (!fromTheVault && !item.files.includes(d.rel)) continue;
+        if (manifest.files && !sizes.has(d.bundlePath) && !fromTheVault) continue;
+        // A copy with blanked keys must not replace a working file on this computer.
+        if (!fromTheVault && item.blanked.includes(d.rel) && (await exists(d.dest))) {
+          warnings.push(`${d.dest}: kept the file already on this computer, because the keys in the moved copy are locked in the vault.`);
+          continue;
+        }
+        const w = await writeDevFile(src, d.dest, d.item, d.rel, rw);
+        if (w) warnings.push(`${d.dest}: ${w}`);
+        filesWritten++;
+      }
+      const ext = manifest.dev!.vscodeExtensions ?? [];
+      if (ext.length && opts.installExtensions) {
+        log(`Installing ${ext.length} VS Code extension(s)`);
+        const r = await installVscodeExtensions(ext);
+        extensionsInstalled = r.installed;
+        if (r.warning) warnings.push(r.warning);
+      } else if (ext.length) {
+        warnings.push(`Your ${ext.length} VS Code extension(s) were not installed. Run "agent-move import" with --install-extensions, or: code ${ext.map((i) => `--install-extension ${i}`).join(' ')}`);
+      }
+    }
+
     // Nothing existed before, so the backup only served the rollback; don't leave an empty one behind.
     if (backupDir && !backedUp.length) {
       await fsp.rm(backupDir, { recursive: true, force: true });
       await fsp.rmdir(path.dirname(backupDir)).catch(() => {});
       backupDir = null;
     }
-    return { plan, backupDir, filesWritten, warnings, backedUp, fromVault };
+    return { plan, backupDir, filesWritten, warnings, backedUp, fromVault, ...(extensionsInstalled ? { extensionsInstalled } : {}) };
   } catch (e) {
     // A failed or cancelled import must not leave a half-written profile behind.
     // Free the unpacked copy first: the failure may be a full disk.
@@ -666,6 +731,31 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
   return place(src, dest);
 }
 
+/**
+ * Write one developer-setup file: JSON through the usual path rewriting, known_hosts and
+ * authorized_keys merged with what is there, other text with old paths rewritten line by line,
+ * and SSH files readable by the owner only.
+ */
+async function writeDevFile(src: string, dest: string, item: string, rel: string, rw: PathRewriter): Promise<string | void> {
+  const buf = await fsp.readFile(src);
+  let w: string | void = undefined;
+  if (/\.json$/i.test(rel)) w = await writeTransformedInner(src, dest, rw, false);
+  else if (buf.includes(0) || (item === 'ssh' && /PRIVATE KEY-----|PuTTY-User-Key-File/.test(buf.toString('latin1')))) {
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    await fsp.writeFile(dest, buf);
+  } else {
+    let text = buf.toString('utf8');
+    if (!rw.isEmpty) text = text.split('\n').map((l) => rw.rewriteEmbedded(l)).join('\n');
+    if (isMergedDevFile(item, rel) && (await exists(dest))) text = mergeLines(await fsp.readFile(dest, 'utf8'), text);
+    await writeFile(dest, text);
+  }
+  if (item === 'ssh' && process.platform !== 'win32') {
+    await fsp.chmod(path.dirname(dest), 0o700).catch(() => {});
+    await fsp.chmod(dest, rel.endsWith('.pub') ? 0o644 : 0o600).catch(() => {});
+  }
+  return w;
+}
+
 /** Move a file into place (same drive), falling back to a copy. */
 async function moveFile(src: string, dest: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
@@ -719,6 +809,7 @@ async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string> 
     [plan.targets.claudeJson, 'claude.json'],
     [plan.targets.codexDir, 'codex'],
     ...(plan.targets.home ?? []).map((p, i): [string, string] => [p, `home-${i + 1}`]),
+    ...[...new Set((plan.targets.dev ?? []).map((d) => d.dest))].map((p, i): [string, string] => [p, `dev-${i + 1}`]),
   ];
   for (const [target, name] of items) {
     if (!target) continue;
@@ -755,7 +846,7 @@ async function recreateLink(at: string, target: string, kind: 'dir' | 'file'): P
 /** A bundle path from the vault must stay inside the tool sections (no "..", no absolute paths). */
 function isSafeBundlePath(bp: string): boolean {
   const parts = bp.split('/');
-  return /^(claude|codex|home)$/.test(parts[0]!) && parts.length > 1 && parts.every((p) => p && p !== '.' && p !== '..' && !/[\\:]/.test(p));
+  return /^(claude|codex|home|dev)$/.test(parts[0]!) && parts.length > 1 && parts.every((p) => p && p !== '.' && p !== '..' && !/[\\:]/.test(p));
 }
 
 /** Read named entries (small files) from a bundle without unpacking it; stops once all are found. */
@@ -832,6 +923,7 @@ export async function importVault(
   const backupDir = path.join(loc.home, '.agent-move-backups', `${timestamp()}-vault`);
   const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-vault-'));
   const result: VaultImportResult = { written: [], fromVault: [], backupDir: null, backedUp: [], warnings: [] };
+  const devCache = new Map<string, string>();
   try {
     for (const [bp, b64] of Object.entries(data.files)) {
       if (!isSafeBundlePath(bp)) continue;
@@ -840,7 +932,11 @@ export async function importVault(
       if (bp === 'claude/claude.json') dest = loc.claudeJson;
       else if (parts[0] === 'claude' && parts[1] === 'config') dest = path.join(loc.claudeDir, ...parts.slice(2));
       else if (parts[0] === 'codex') dest = path.join(loc.codexDir, ...parts.slice(1));
-      else dest = path.join(loc.home, ...parts.slice(1));
+      else if (parts[0] === 'dev') {
+        const d = parts.length > 2 ? await devDestination(parts[1]!, parts.slice(2).join('/'), loc.home, process.platform, devCache) : null;
+        if (!d) continue;
+        dest = d;
+      } else dest = path.join(loc.home, ...parts.slice(1));
       if (await exists(dest)) {
         const copy = path.join(backupDir, ...parts);
         await fsp.mkdir(path.dirname(copy), { recursive: true });
@@ -862,7 +958,7 @@ export async function importVault(
         const tmp = path.join(work, ...parts);
         await fsp.mkdir(path.dirname(tmp), { recursive: true });
         await fsp.writeFile(tmp, content);
-        const w = await writeTransformed(tmp, dest, rw);
+        const w = parts[0] === 'dev' ? await writeDevFile(tmp, dest, parts[1]!, parts.slice(2).join('/'), rw) : await writeTransformed(tmp, dest, rw);
         if (w) result.warnings.push(`${dest}: ${w}`);
       }
       result.written.push(dest);

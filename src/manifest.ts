@@ -43,6 +43,12 @@ export interface Manifest {
    * sign-in and secret files that travel only inside the vault.
    */
   vault?: { files: string[]; logins: boolean };
+  /**
+   * Developer setup (git, SSH, package managers, VS Code, shell profiles) under "dev/<id>/".
+   * `files` travel readable; `vaulted` (private keys, credential files) only inside the vault;
+   * `blanked` are readable files whose keys were blanked (the vault, if any, has them whole).
+   */
+  dev?: { items: DevItemRecord[]; vscodeExtensions?: string[] };
   /** A keys-only bundle (agent-move vault export): just the vault, no settings or history. */
   vaultOnly?: boolean;
   /** Every file in the bundle (bundle-relative, '/'-separated) with size and sha256. */
@@ -62,4 +68,14 @@ export interface LinkRecord {
   /** '/'-separated target, relative to the home folder. */
   target: string;
   kind: 'dir' | 'file';
+}
+
+export interface DevItemRecord {
+  id: string;
+  label: string;
+  /** Source platform's root folder, for display. */
+  root: string;
+  files: string[];
+  vaulted: string[];
+  blanked: string[];
 }
