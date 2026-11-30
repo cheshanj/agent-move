@@ -86,8 +86,10 @@ test('JSON with a BOM or comments is still cleaned', async () => {
     const a = await fs.readFile(path.join(x, 'claude', 'config', 'plugins', 'a', '.mcp.json'), 'utf8');
     const b = await fs.readFile(path.join(x, 'claude', 'config', 'plugins', 'b', 'config.json'), 'utf8');
     assert.ok(!a.includes('bom-secret'));
-    assert.ok(!b.includes('jsonc-secret') && b.includes('// comment'));
-    assert.ok(res.manifest.warnings.some((w) => /not plain JSON/.test(w)));
+    // Comments are dropped once keys are blanked: the file gets the full check, not text matching.
+    assert.ok(!b.includes('jsonc-secret'));
+    assert.deepEqual(JSON.parse(b), { token: '' });
+    assert.ok(res.manifest.warnings.some((w) => /had comments/.test(w)));
     assert.deepEqual(stripSecretsJsonText('{"password": "p", "x": "y"}').text, '{"password": "", "x": "y"}');
   } finally {
     await fs.rm(root, { recursive: true, force: true });

@@ -329,7 +329,7 @@ const views = {
       ${needNote(plan, S.imp.freeBytes)}
       ${errorNote()}
       <div class="actions"><button class="btn primary" type="button" id="do-import">${ic('import')}${S.imp.running?.length ? 'I closed them, import' : `Import ${plural(files, 'file')}`}</button>${
-        S.imp.running?.length ? `<button class="btn" type="button" id="import-anyway">Import anyway</button>` : ''
+        S.imp.running?.length || S.imp.checkFailed ? `<button class="btn" type="button" id="import-anyway">Import anyway</button>` : ''
       }<button class="btn link" type="button" data-go="importOpen">Back</button></div>`;
   },
 
@@ -639,7 +639,10 @@ async function doImport(allowRunning = false) {
     S.info = null;
     if (err.name === 'AbortError') S.info = 'The import was cancelled. Your files are as they were before.';
     else if (err.name === 'AgentsRunningError') S.imp.running = err.running;
-    else if (err.name === 'NotEnoughSpaceError') S.error = `This drive is too full. The import needs about ${mb(err.needed)} and ${mb(err.free)} is free. Free up some space, then press Import again. Nothing was changed.`;
+    else if (err.name === 'ProcessCheckError') {
+      S.imp.checkFailed = true;
+      S.error = "Couldn't check whether Claude Code or Codex is open. Close them, then press Import anyway.";
+    } else if (err.name === 'NotEnoughSpaceError') S.error = `This drive is too full. The import needs about ${mb(err.needed)} and ${mb(err.free)} is free. Free up some space, then press Import again. Nothing was changed.`;
     else S.error = err.message;
     render();
   }

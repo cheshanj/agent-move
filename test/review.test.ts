@@ -184,6 +184,21 @@ test('rollback moves the backup back and marks it used', async () => {
   }
 });
 
+test('on Windows the bundle is limited to this account', { skip: process.platform !== 'win32' }, async () => {
+  const root = await tmp();
+  try {
+    await write(path.join(root, 'old', '.claude', 'CLAUDE.md'), 'hi');
+    const out = path.join(root, 'b.tgz');
+    const res = await exportBundle(resolveLocations({ home: path.join(root, 'old') }, {}), { out, claude: true, codex: false, history: true });
+    assert.ok(!res.manifest.warnings.some((w) => w.includes('limit')), res.manifest.warnings.join('\n'));
+    const { execFileSync } = await import('node:child_process');
+    const acl = execFileSync('icacls', [out], { encoding: 'utf8' });
+    assert.doesNotMatch(acl, /Everyone|BUILTIN\\Users|Authenticated Users|\(I\)/i, acl);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 test('the bundle is owner-only from the start', { skip: process.platform === 'win32' }, async () => {
   const root = await tmp();
   try {

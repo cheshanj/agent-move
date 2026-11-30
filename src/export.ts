@@ -2,6 +2,9 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { pipeline } from 'node:stream/promises';
 import os from 'node:os';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import path from 'node:path';
 import * as tar from 'tar';
 import { copyFile, exists, findCwdInJsonl, sha256File, sizeOf, walk, writeFile, type Entry } from './fsutil.js';
@@ -25,7 +28,7 @@ import {
   sanitizeClaudeJson,
   stripMcpSecretsJson,
   stripSecretsJson,
-  stripSecretsJsonText,
+  parseJsonc,
   stripMcpSecretsToml,
   shouldSkip,
   isSecretFile,
@@ -102,6 +105,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
   const vaultFiles = new Map<string, Buffer>();
   const stage = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-'));
   const outAbs = path.resolve(opts.out);
+  // The bundle is written to a new temporary file next to the destination and renamed into place
+  // only once it is complete, so a failed or cancelled export never costs an earlier bundle.
+  const partAbs = path.join(path.dirname(outAbs), `.${path.basename(outAbs)}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.partial`);
   const skipped: string[] = [];
   const warnings: string[] = [];
   const errors: { path: string; message: string }[] = [];
@@ -356,11 +362,13 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     const bytesTotal = list.reduce((a, f) => a + f.size, 0);
     let bytesDone = 0;
     await fsp.mkdir(path.dirname(outAbs), { recursive: true });
-    // Start from a new file so it is owner-only from the first byte (mode applies on create).
-    await fsp.rm(outAbs, { force: true });
+    // A new file ('wx' fails if it exists), owner-only before any data goes in.
+    await fsp.writeFile(partAbs, '', { flag: 'wx', mode: 0o600 });
     pack = new tar.Pack({ gzip: true, portable: true });
     wroteOut = true;
-    written = pipeline(pack as unknown as NodeJS.ReadableStream, fs.createWriteStream(outAbs, { mode: 0o600 }), ...(signal ? [{ signal }] : []));
+    const acl = await restrictToOwner(partAbs);
+    if (acl) warnings.push(acl);
+    written = pipeline(pack as unknown as NodeJS.ReadableStream, fs.createWriteStream(partAbs, { flags: 'r+' }), ...(signal ? [{ signal }] : []));
     written.catch(() => {}); // awaited below; avoid an unhandled rejection while packing
     progress({ phase: 'pack', done: 0, total: list.length, bytesDone, bytesTotal });
     for (const [i, f] of list.entries()) {
@@ -381,14 +389,16 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     await written;
     progress({ phase: 'pack', done: list.length, total: list.length, bytesDone: bytesTotal, bytesTotal });
     // The bundle holds private history: keep it readable by the owner only.
-    await fsp.chmod(outAbs, 0o600).catch(() => {});
+    await fsp.chmod(partAbs, 0o600).catch(() => {});
+    await fsp.rename(partAbs, outAbs);
+    wroteOut = false;
     return { out: outAbs, manifest, skipped };
   } catch (e) {
     if (wroteOut) {
       // Let the output stream settle (open/close) first, or the file can reappear after removal.
       pack?.destroy();
       await written?.catch(() => {});
-      await fsp.rm(outAbs, { force: true, maxRetries: 10, retryDelay: 50 });
+      await fsp.rm(partAbs, { force: true, maxRetries: 10, retryDelay: 50 });
     }
     throw e;
   } finally {
@@ -553,8 +563,32 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     const where = `${label}/${rel}`;
     let hits: string[];
     let cleaned: string | null = null;
+    let parsed: unknown;
+    let jsonc = false;
     try {
-      const parsed = parseJsonLenient(text);
+      parsed = parseJsonLenient(text);
+    } catch {
+      try {
+        // Comments or trailing commas (VS Code settings, hand-edited configs): parse those too, so
+        // args, URLs and env blocks get the same full check as plain JSON.
+        parsed = parseJsonc(text);
+        jsonc = true;
+      } catch {
+        // Can't be checked for keys: it never travels readable (only inside the vault, if there is one).
+        await fsp.rm(staged, { force: true });
+        if (opts.vault) vaultFiles.set(path.relative(stage, staged).split(path.sep).join('/'), Buffer.from(text));
+        if (opts.keepSecrets) {
+          await writeFile(staged, text);
+          warnings.push(`${where} isn't valid JSON, so it couldn't be checked for keys; it was kept as it is.`);
+          return;
+        }
+        warnings.push(
+          `${where} isn't valid JSON, so it couldn't be checked for keys and was left out${opts.vault ? ' of the readable part (it is in the vault)' : ''}. Copy it by hand if you need it.`,
+        );
+        return;
+      }
+    }
+    {
       // .mcp.json holds servers either under "mcpServers" or at the top level (plugins).
       const p = parsed as Record<string, unknown>;
       const wrap = rel.endsWith('.mcp.json') && !!p && typeof p === 'object' && !Array.isArray(p) && !('mcpServers' in p);
@@ -562,15 +596,11 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       hits = r.stripped;
       if (hits.length) {
         const value = wrap ? (r.value as Record<string, unknown>).mcpServers : r.value;
-        const indent = /^﻿?[\[{]\s*\n(\s+)/.exec(text)?.[1]?.length ?? 0;
+        const indent = /^\uFEFF?[\[{]\s*\n(\s+)/.exec(text)?.[1]?.length ?? (jsonc ? 2 : 0);
         cleaned = JSON.stringify(value, null, indent) + (text.endsWith('\n') ? '\n' : '');
+        if (jsonc && !opts.keepSecrets)
+          warnings.push(`${where} had comments; keys in it were blanked, so the readable copy has no comments${opts.vault ? ' (the vault keeps the original)' : ''}.`);
       }
-    } catch {
-      const r = stripSecretsJsonText(text);
-      hits = r.stripped;
-      cleaned = r.text;
-      if (hits.length && !opts.keepSecrets)
-        warnings.push(`${where} is not plain JSON; secret-looking values in it were blanked by text matching. Check it on the new computer.`);
     }
     if (!hits.length) return;
     if (opts.keepSecrets) {
@@ -582,6 +612,21 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       await writeFile(staged, cleaned);
     }
     stripped.push(...hits.map((h) => `${where} ${h}`));
+  }
+}
+
+/**
+ * Limit a file to the current user on Windows, where chmod doesn't change who can read it: remove
+ * inherited permissions and grant only this account. Returns a warning when that wasn't possible
+ * (FAT/exFAT USB drives have no permissions; some network shares refuse ACL changes).
+ */
+async function restrictToOwner(file: string): Promise<string | void> {
+  if (process.platform !== 'win32') return;
+  const user = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${os.userInfo().username}` : os.userInfo().username;
+  try {
+    await promisify(execFile)('icacls', [file, '/inheritance:r', '/grant:r', `${user}:F`], { windowsHide: true, timeout: 30_000 });
+  } catch {
+    return `Couldn't limit ${path.basename(file)} to your account (the drive may not support permissions, such as a FAT/exFAT USB stick or some network shares). Anyone who can open the drive can read it.`;
   }
 }
 

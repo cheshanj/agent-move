@@ -287,7 +287,7 @@ async function main(argv: string[]): Promise<number> {
         const password = await askVaultPassword(true, true);
         if (!password) throw new Error('A password is needed to open the vault.');
         if (!values.force) {
-          const running = await findRunningAgents();
+          const running = await findRunningAgents({ strict: true });
           if (running.length) throw new Error('Close Claude Code and Codex first, so they don\'t overwrite the restored keys. (Or re-run with --force.)');
         }
         const r = await importVault(file, loc, { password, maps, log });
@@ -312,7 +312,7 @@ async function main(argv: string[]): Promise<number> {
         }
       }
       if (!values.force) {
-        const running = await findRunningAgents();
+        const running = await findRunningAgents({ strict: true });
         if (running.length) {
           for (const r of running) console.error(`  running: ${r.command} (pid ${r.pid})`);
           throw new Error('Close Claude Code and Codex before undoing, so none of their files are in use. (Or re-run with --force.)');
