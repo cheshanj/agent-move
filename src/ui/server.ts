@@ -385,7 +385,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const known = (await listBackups(loc)).some((e) => path.resolve(e.dir) === dir);
       if (!known) throw new HttpError(400, 'That backup is not in ~/.agent-move-backups.');
       if (!bool(b.allowRunning, false)) {
-        const running = await findRunningAgents();
+        const running = await findRunningAgents({ strict: true });
         if (running.length) throw new HttpError(409, 'Close Claude Code and Codex before undoing, so none of their files are in use.');
       }
       busy = true;

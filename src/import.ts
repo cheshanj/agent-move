@@ -116,6 +116,8 @@ export async function unpack(
   const createdParent = await fsp.mkdir(parent, { recursive: true });
   const dir = await fsp.mkdtemp(path.join(parent, opts.parentDir ? '.agent-move-unpack-' : 'agent-move-in-'));
   try {
+    // Marks the folder as in use by this process, so another import's cleanup leaves it alone.
+    await fsp.writeFile(path.join(dir, UNPACK_OWNER), JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: new Date().toISOString() }));
     const bytesTotal = (await fsp.stat(bundle)).size;
     let bytesDone = 0;
     let entries = 0;
@@ -275,7 +277,7 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       if (opts.dryRun) return { plan, backupDir: null, filesWritten: 0, warnings: [], backedUp: [], fromVault: [] };
       if (!opts.vaultPassword) throw new Error('This file holds only keys and sign-ins, locked in a vault. Enter the vault password to import it.');
       if (!opts.allowRunning) {
-        const running = await findRunningAgents();
+        const running = await findRunningAgents({ strict: true });
         if (running.length) throw new AgentsRunningError(running);
       }
       const r = await importVault(bundle, loc, { password: opts.vaultPassword, maps: opts.maps, log, signal });
@@ -291,7 +293,7 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
   // Check what can be checked before the long unpack.
   if (opts.vaultPassword) await checkVaultPassword(bundle, opts.vaultPassword, signal);
   if (!opts.allowRunning) {
-    const running = await findRunningAgents();
+    const running = await findRunningAgents({ strict: true });
     if (running.length) throw new AgentsRunningError(running);
   }
   await sweepStaleUnpacks(loc.home);
@@ -332,6 +334,8 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
     const vaultPaths = new Set(fromVault);
 
     const rw = new PathRewriter(plan.mappings, currentStyle());
+    await refuseLinkedRoots([plan.targets.claudeDir, plan.targets.claudeJson, plan.targets.codexDir]);
+    const guard = linkGuard();
     // The backup is a full copy of what is there now; make sure it fits before touching anything.
     if (opts.backup) await requireFreeSpace(loc.home, plan.estimate.backupBytes, 'back up your current files');
     if (opts.backup) {
@@ -375,7 +379,13 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
         if (rel === null) continue;
         // Database sidecars (-wal/-shm) are moved together with their database, before it.
         if (!(await exists(f.abs))) continue;
-        const w = await writeTransformed(f.abs, path.join(destRoot, ...rel.split('/')), rw, true);
+        const dest = path.join(destRoot, ...rel.split('/'));
+        const link = await guard.check(destRoot, dest);
+        if (link) {
+          guard.skip(link);
+          continue;
+        }
+        const w = await writeTransformed(f.abs, dest, rw, true);
         if (w) warnings.push(`${tool === 'claude' ? '~/.claude' : tool === 'codex' ? '~/.codex' : '~'}/${rel}: ${w}`);
         filesWritten++;
       }
@@ -452,7 +462,13 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
           warnings.push(`Skipped a link with an unsafe path in the bundle: ${l.path}`);
           continue;
         }
-        const w = await recreateLink(path.join(toolDir, ...l.path.split('/')), path.join(loc.home, ...l.target.split('/')), l.kind);
+        const at = path.join(toolDir, ...l.path.split('/'));
+        const viaLink = await guard.check(toolDir, path.dirname(at));
+        if (viaLink) {
+          guard.skip(viaLink);
+          continue;
+        }
+        const w = await recreateLink(at, path.join(loc.home, ...l.target.split('/')), l.kind);
         if (w) warnings.push(`${l.tool === 'claude' ? '~/.claude' : '~/.codex'}/${l.path}: ${w}`);
       }
     }
@@ -476,6 +492,11 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
           warnings.push(`${d.dest}: kept the file already on this computer, because the keys in the moved copy are locked in the vault.`);
           continue;
         }
+        const link = await guard.check(isInsidePath(d.dest, loc.home) ? loc.home : path.dirname(d.dest), d.dest);
+        if (link) {
+          guard.skip(link);
+          continue;
+        }
         const w = await writeDevFile(src, d.dest, d.item, d.rel, rw);
         if (w) warnings.push(`${d.dest}: ${w}`);
         filesWritten++;
@@ -490,6 +511,8 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
         warnings.push(`Your ${ext.length} VS Code extension(s) were not installed. Run "agent-move import" with --install-extensions, or: code ${ext.map((i) => `--install-extension ${i}`).join(' ')}`);
       }
     }
+
+    warnings.push(...guard.warnings());
 
     // Nothing existed before, so the backup only served the rollback; don't leave an empty one behind.
     if (backupDir && !backedUp.length) {
@@ -524,13 +547,40 @@ async function removeQuietly(p: string): Promise<void> {
   await fsp.rm(p, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
 }
 
-/** Remove unpack folders left by an import that was killed (older than 5 minutes). */
+const UNPACK_OWNER = '.agent-move-owner.json';
+
+/**
+ * Remove unpack folders left by an import that was killed. Only folders with the exact name
+ * agent-move gives them are touched, and only when the process that made them is gone (or,
+ * for folders without an owner record, when they are more than a day old).
+ */
 async function sweepStaleUnpacks(home: string): Promise<void> {
   for (const name of await fsp.readdir(home).catch(() => [] as string[])) {
-    if (!name.startsWith('.agent-move-unpack-')) continue;
+    if (!/^\.agent-move-unpack-[A-Za-z0-9]{6}$/.test(name)) continue;
     const p = path.join(home, name);
-    const st = await fsp.stat(p).catch(() => null);
-    if (st?.isDirectory() && Date.now() - st.mtimeMs > 5 * 60_000) await removeQuietly(p);
+    const st = await fsp.lstat(p).catch(() => null);
+    if (!st?.isDirectory() || Date.now() - st.mtimeMs < 5 * 60_000) continue;
+    let owner: { pid?: number; host?: string } | null = null;
+    try {
+      owner = JSON.parse(await fsp.readFile(path.join(p, UNPACK_OWNER), 'utf8')) as { pid?: number; host?: string };
+    } catch {
+      owner = null;
+    }
+    if (owner) {
+      // Another computer sharing this home folder, or a process that is still running: leave it.
+      if (owner.host !== os.hostname() || (typeof owner.pid === 'number' && isAlive(owner.pid))) continue;
+    } else if (Date.now() - st.mtimeMs < 24 * 3600_000) continue;
+    await removeQuietly(p);
+  }
+}
+
+function isAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === 'EPERM';
   }
 }
 
@@ -766,6 +816,66 @@ async function writeDevFile(src: string, dest: string, item: string, rel: string
   return w;
 }
 
+/**
+ * Folders an import writes into must be real folders: writing through a link (or Windows junction)
+ * would change files somewhere else, outside the backup, and undo couldn't put them back.
+ */
+export class LinkedTargetError extends Error {
+  constructor(public readonly target: string, linkTo: string) {
+    super(`${target} is a link to ${linkTo}. agent-move can't back that up safely, so nothing was written. Import with --claude-dir/--codex-dir set to the real folder, or replace the link with a folder.`);
+    this.name = 'LinkedTargetError';
+  }
+}
+
+async function refuseLinkedRoots(roots: (string | undefined)[]): Promise<void> {
+  for (const r of roots) {
+    if (!r) continue;
+    const st = await fsp.lstat(r).catch(() => null);
+    if (st?.isSymbolicLink()) throw new LinkedTargetError(r, await fsp.readlink(r).catch(() => 'another folder'));
+  }
+}
+
+/**
+ * Finds links on the way to files that are about to be written. `check(base, dest)` returns the
+ * first link between `base` (not included) and `dest` (included), or null. Folder answers are cached.
+ */
+function linkGuard() {
+  const dirs = new Map<string, string | null>();
+  const skipped = new Map<string, number>();
+  async function dirLink(base: string, dir: string): Promise<string | null> {
+    if (dir === base || !isInsidePath(dir, base)) return null;
+    if (dirs.has(dir)) return dirs.get(dir)!;
+    const parent = await dirLink(base, path.dirname(dir));
+    let r = parent;
+    if (!r) {
+      const st = await fsp.lstat(dir).catch(() => null);
+      r = st?.isSymbolicLink() ? dir : null;
+    }
+    dirs.set(dir, r);
+    return r;
+  }
+  return {
+    async check(base: string, dest: string): Promise<string | null> {
+      const d = await dirLink(base, path.dirname(dest));
+      if (d) return d;
+      const st = await fsp.lstat(dest).catch(() => null);
+      return st?.isSymbolicLink() ? dest : null;
+    },
+    /** Record a file that was not written because of `link`. */
+    skip(link: string) {
+      skipped.set(link, (skipped.get(link) ?? 0) + 1);
+    },
+    warnings(): string[] {
+      return [...skipped].map(([l, n]) => `${l} is a link to another place, so ${n === 1 ? 'the file' : `${n} files`} from the bundle meant to go through it ${n === 1 ? 'was' : 'were'} not written (writing through it would change files outside the backup).`);
+    },
+  };
+}
+
+function isInsidePath(p: string, dir: string): boolean {
+  const r = path.relative(dir, p);
+  return r === '' || (!r.startsWith('..') && !path.isAbsolute(r));
+}
+
 /** Move a file into place (same drive), falling back to a copy. */
 async function moveFile(src: string, dest: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
@@ -938,10 +1048,16 @@ export async function importVault(
   const backupDir = path.join(loc.home, '.agent-move-backups', `${timestamp()}-vault`);
   const work = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-vault-'));
   const result: VaultImportResult = { written: [], fromVault: [], backupDir: null, backedUp: [], warnings: [] };
+  const guard = linkGuard();
   const devCache = new Map<string, string>();
   const info: BackupInfo = { createdAt: new Date().toISOString(), targets: [] };
+  const touchesClaude = Object.keys(data.files).some((bp) => bp.startsWith('claude/'));
+  const touchesCodex = Object.keys(data.files).some((bp) => bp.startsWith('codex/'));
+  await refuseLinkedRoots([touchesClaude ? loc.claudeDir : undefined, touchesClaude ? loc.claudeJson : undefined, touchesCodex ? loc.codexDir : undefined]);
+  let writing = false;
   try {
     for (const [bp, b64] of Object.entries(data.files)) {
+      opts.signal?.throwIfAborted();
       if (!isSafeBundlePath(bp)) continue;
       const parts = bp.split('/');
       let dest: string;
@@ -953,6 +1069,12 @@ export async function importVault(
         if (!d) continue;
         dest = d;
       } else dest = path.join(loc.home, ...parts.slice(1));
+      const base = parts[0] === 'codex' ? loc.codexDir : parts[0] === 'claude' && bp !== 'claude/claude.json' ? loc.claudeDir : isInsidePath(dest, loc.home) ? loc.home : path.dirname(dest);
+      const link = await guard.check(base, dest);
+      if (link) {
+        guard.skip(link);
+        continue;
+      }
       // Every target is recorded in backup.json, so "agent-move undo" can put things back
       // (a file that wasn't there before is moved aside on undo).
       const name = `file-${info.targets.length + 1}`;
@@ -965,6 +1087,7 @@ export async function importVault(
       info.targets.push({ name, path: dest, existed });
       await writeFile(path.join(backupDir, BACKUP_INFO), JSON.stringify(info, null, 2));
       result.backupDir = backupDir;
+      writing = true;
       const content = Buffer.from(b64, 'base64');
       if (bp === 'claude/claude.json') {
         const incoming = rw.rewriteJson(JSON.parse(content.toString('utf8')), true) as Record<string, unknown>;
@@ -986,6 +1109,21 @@ export async function importVault(
       result.fromVault.push(bp);
       opts.log?.(`Restored ${dest}`);
     }
+    result.warnings.push(...guard.warnings());
+  } catch (e) {
+    // Put back what was there before, as a full import does, so a failure leaves no half-restored keys.
+    if (writing && result.backupDir) {
+      try {
+        await restoreBackup(result.backupDir, { move: true });
+        opts.log?.('Vault import stopped; restored the previous files.');
+      } catch (re) {
+        throw new Error(
+          `Vault import failed (${(e as Error).message}) and the automatic restore also failed (${(re as Error).message}). ` +
+            `Your previous files are in ${result.backupDir}; run "agent-move undo ${result.backupDir}".`,
+        );
+      }
+    }
+    throw e;
   } finally {
     await removeQuietly(work);
   }

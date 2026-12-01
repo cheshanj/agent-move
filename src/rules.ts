@@ -125,6 +125,48 @@ export function parseJsonLenient(text: string): unknown {
 }
 
 /**
+ * Parse JSON with comments and trailing commas (VS Code style JSONC). Comments are dropped:
+ * strings are copied as they are, `//` and block comments and commas before a closing bracket
+ * are removed outside strings. Throws if the result still isn't JSON.
+ */
+export function parseJsonc(text: string): unknown {
+  let out = '';
+  let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  while (i < text.length) {
+    const c = text[i]!;
+    if (c === '"') {
+      let j = i + 1;
+      while (j < text.length && text[j] !== '"') j += text[j] === '\\' ? 2 : 1;
+      out += text.slice(i, j + 1);
+      i = j + 1;
+    } else if (c === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+    } else if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      if (end < 0) throw new SyntaxError('Unterminated comment');
+      i = end + 2;
+    } else if (c === ',') {
+      // A trailing comma: the next thing after whitespace and comments closes an array or object.
+      let j = i + 1;
+      for (;;) {
+        while (j < text.length && /\s/.test(text[j]!)) j++;
+        if (text[j] === '/' && text[j + 1] === '/') while (j < text.length && text[j] !== '\n') j++;
+        else if (text[j] === '/' && text[j + 1] === '*') {
+          const end = text.indexOf('*/', j + 2);
+          j = end < 0 ? text.length : end + 2;
+        } else break;
+      }
+      if (text[j] !== '}' && text[j] !== ']') out += c;
+      i++;
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return JSON.parse(out);
+}
+
+/**
  * Fallback for JSON that can't be parsed (comments, trailing commas): blank `"secretKey": "value"`
  * pairs by text matching, so the file never travels with its keys intact.
  */

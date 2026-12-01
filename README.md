@@ -124,10 +124,13 @@ The import preview lists every project and flags paths that don't exist on the n
 
 ## Safety
 
-- Import refuses to run while Claude Code or Codex is open (they could overwrite or lock files). Close them first, or pass `--force`.
+- Import refuses to run while Claude Code or Codex is open (they could overwrite or lock files), including the Codex desktop app. If the process list can't be read, it refuses too. Close them first, or pass `--force`.
 - Every file in the bundle has a sha256 checksum; a damaged or truncated bundle is rejected before anything is written.
 - Import checks free disk space before it unpacks and before it backs up, and refuses to start if Claude Code or Codex is running.
-- If an import fails or is cancelled partway (including with Ctrl+C), the backup is moved back into place automatically. Ctrl+C during export removes the partial bundle.
+- If an import (or a `vault import`) fails or is cancelled partway (including with Ctrl+C), the backup is moved back into place automatically.
+- Export writes to a temporary file and renames it into place only when it is complete, so a cancelled or failed export never removes an earlier bundle of the same name.
+- Import never writes through a link or junction that is already on the new computer (that would change files outside the backup): those files are skipped with a warning, and a tool folder that is itself a link is refused.
+- JSON files with comments get the same key check as plain JSON. A JSON file that can't be read at all is left out of the readable part (it goes into the vault, if you use one).
 - Files that can't be read during export are listed instead of silently dropped, and files whose names Windows can't create are skipped with a warning.
 - Existing files are backed up to `~/.agent-move-backups/<timestamp>/` before import
   (`--no-backup` to skip), and `agent-move undo` puts them back. Undo moves the current files into the backup folder rather than deleting them. Files on the new computer that are not in the bundle are left alone.
@@ -135,7 +138,10 @@ The import preview lists every project and flags paths that don't exist on the n
 - Export warns about secret-looking values it keeps, such as API keys in MCP server `env`
   blocks, so you can decide whether to rotate them.
 - **The bundle contains your chat history**, which may include anything you pasted into a
-  chat. It is written with owner-only permissions. Don't share it, and delete it after importing.
+  chat. It is written readable by your account only: owner-only permissions on macOS and Linux, and
+  an access list for your account alone on Windows (set with `icacls`). FAT/exFAT USB drives and some
+  network shares have no permissions, so anyone with the file can read it there; export warns when
+  that happens. Don't share it, and delete it after importing.
 
 ## Commands
 

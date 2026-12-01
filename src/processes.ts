@@ -13,14 +13,25 @@ const PATTERNS: [RunningAgent['tool'], RegExp][] = [
   // Windows command lines often quote the program: "C:\\...\\claude.exe" --resume
   ['claude', /(^|[\\/\s"])claude(\.exe)?(\s|"|$)|@anthropic-ai[\\/]claude-code/i],
   ['codex', /(^|[\\/\s"])(codex|codex-cli|Codex)(\.exe)?(\s|"|$)|@openai[\\/]codex/i],
+  // The Codex desktop app ships as ChatGPT.exe (Windows package OpenAI.Codex / OpenAI.ChatGPT) or Codex.app.
+  ['codex', /(^|[\\/"])ChatGPT(\.exe)?("|\s|$)|OpenAI\.(Codex|ChatGPT)|Codex\.app\/Contents\/MacOS\/|ChatGPT\.app\/Contents\/MacOS\/ChatGPT(\s|$)/i],
 ];
+
+/** The process list could not be read, so it is unknown whether Claude Code or Codex is running. */
+export class ProcessCheckError extends Error {
+  constructor(cause: string) {
+    super(`Couldn't check whether Claude Code or Codex is running (${cause}). Close them, then import again with --force (or "Import anyway" in the app).`);
+    this.name = 'ProcessCheckError';
+  }
+}
 
 /**
  * Claude Code or Codex processes that are running now. They can overwrite
  * imported files or hold them locked, so import refuses while any are found.
- * Returns [] if the process list can't be read.
+ * Returns [] if the process list can't be read; with `strict`, throws ProcessCheckError instead,
+ * so an import never goes ahead on an unknown answer.
  */
-export async function findRunningAgents(): Promise<RunningAgent[]> {
+export async function findRunningAgents(opts: { strict?: boolean } = {}): Promise<RunningAgent[]> {
   let lines: { pid: number; command: string }[] = [];
   try {
     if (process.platform === 'win32') {
@@ -33,9 +44,11 @@ export async function findRunningAgents(): Promise<RunningAgent[]> {
         .filter((m): m is RegExpExecArray => !!m)
         .map((m) => ({ pid: Number(m[1]), command: m[2]! }));
     }
-  } catch {
+  } catch (e) {
+    if (opts.strict) throw new ProcessCheckError((e as NodeJS.ErrnoException).code ?? (e as Error).message.split('\n')[0]!);
     return [];
   }
+  if (!lines.length && opts.strict) throw new ProcessCheckError('the process list was empty');
   const out: RunningAgent[] = [];
   for (const l of lines) {
     if (l.pid === process.pid || /agent-move/i.test(l.command)) continue;
