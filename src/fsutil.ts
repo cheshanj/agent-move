@@ -63,6 +63,44 @@ export async function copyFile(src: string, dest: string): Promise<void> {
   await fsp.copyFile(src, dest);
 }
 
+/**
+ * Copy a file or folder tree, keeping links as links. Unlike fs.cp with verbatimSymlinks, a link
+ * to a folder is recreated as a junction on Windows: creating a symbolic link there needs admin
+ * rights or Developer Mode, so fs.cp fails with EPERM on a normal account (e.g. when backing up a
+ * ~/.claude whose skills are junctions). A file link that can't be recreated is copied as a file.
+ */
+export async function copyTree(src: string, dest: string): Promise<void> {
+  const st = await fsp.lstat(src);
+  if (st.isSymbolicLink()) {
+    const target = await fsp.readlink(src);
+    const isDir = await fsp
+      .stat(src)
+      .then((s) => s.isDirectory())
+      .catch(() => false);
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    if (process.platform === 'win32' && isDir) {
+      await fsp.symlink(path.resolve(path.dirname(src), target), dest, 'junction');
+      return;
+    }
+    try {
+      await fsp.symlink(target, dest, isDir ? 'dir' : 'file');
+    } catch (e) {
+      if (isDir || (e as NodeJS.ErrnoException).code !== 'EPERM') throw e;
+      await fsp.copyFile(src, dest); // follows the link: the content survives, the link does not
+    }
+    return;
+  }
+  if (st.isDirectory()) {
+    await fsp.mkdir(dest, { recursive: true });
+    for (const name of await fsp.readdir(src)) await copyTree(path.join(src, name), path.join(dest, name));
+    return;
+  }
+  if (st.isFile()) {
+    await fsp.mkdir(path.dirname(dest), { recursive: true });
+    await fsp.copyFile(src, dest);
+  }
+}
+
 export async function writeFile(dest: string, data: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   await fsp.writeFile(dest, data);

@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { parse as parseToml } from 'smol-toml';
-import { copyFile, exists, sha256File, sizeOf, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
+import { copyFile, copyTree, exists, sha256File, sizeOf, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
 import { remapDbPaths } from './sqlite.js';
 import { findRunningAgents, type RunningAgent } from './processes.js';
 import { restoreBackup } from './restore.js';
@@ -934,7 +934,7 @@ async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string> 
   for (const [target, name] of items) {
     if (!target) continue;
     const existed = await exists(target);
-    if (existed) await fsp.cp(target, path.join(root, name), { recursive: true, verbatimSymlinks: true });
+    if (existed) await copyTree(target, path.join(root, name));
     info.targets.push({ name, path: target, existed });
   }
   await writeFile(path.join(root, BACKUP_INFO), JSON.stringify(info, null, 2));

@@ -1,6 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { exists, timestamp } from './fsutil.js';
+import { copyTree, exists, timestamp } from './fsutil.js';
 import { BACKUP_INFO, type BackupInfo } from './import.js';
 import type { Locations } from './locations.js';
 
@@ -79,9 +79,9 @@ export async function restoreBackup(backupDir: string, opts: RestoreOptions = {}
             await fsp.rename(saved, staged);
             stagedByMove = true;
           } catch {
-            await fsp.cp(saved, staged, { recursive: true, verbatimSymlinks: true });
+            await copyTree(saved, staged);
           }
-        } else await fsp.cp(saved, staged, { recursive: true, verbatimSymlinks: true });
+        } else await copyTree(saved, staged);
       }
       // 2. Rename the current files out of the way (same folder: a rename, never copy-then-delete).
       const hadCurrent = await exists(t.path);
