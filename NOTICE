@@ -1,0 +1,13 @@
+agent-move
+Copyright 2026 the agent-move authors
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The snapshot backup design (content-defined chunking, keyed piece ids, packs and
+index files, a wrapped master key, two-phase cleanup and verify) follows ideas from
+Kopia (https://github.com/kopia/kopia), Copyright the Kopia authors, Apache-2.0.
+No Kopia source code is included.
+
+Writing only while the apps are closed, and the planned rule of never merging a chat
+continued on two computers, were inspired by codexSync (https://github.com/kroxiksut/codexSync,
+GPL-3.0). Only ideas were used; no codexSync code is included.

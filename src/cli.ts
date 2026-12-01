@@ -6,7 +6,7 @@ import { parseArgs } from 'node:util';
 import { exportBundle } from './export.js';
 import { importBundle, importVault, planImport, readManifest, type ImportPlan } from './import.js';
 import { MIN_PASSWORD_LENGTH, checkPassword, generatePassword } from './vault.js';
-import { resolveLocations, type LocationOverrides } from './locations.js';
+import { resolveLocations, type LocationOverrides, type Locations } from './locations.js';
 import { parseMapping, type Mapping } from './rewrite.js';
 import { VERSION } from './version.js';
 import { listBackups, restoreBackup } from './restore.js';
@@ -26,6 +26,17 @@ Usage:
   agent-move import FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
                          [--no-claude] [--no-codex] [--no-dev] [--install-extensions]
   agent-move undo [BACKUP_DIR]
+
+  agent-move repo init DIR          Create a backup folder (asks for its password)
+  agent-move repo passwd            Change the backup folder's password
+  agent-move snapshot               Take a snapshot now (only changes are stored)
+  agent-move snapshots              List snapshots
+  agent-move restore [ID|latest] [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
+  agent-move restore [ID|latest] --path PATH ... [--to DIR]
+  agent-move import --from-repo DIR [--snapshot ID] [--map OLD=NEW ...]
+  agent-move export --from-snapshot ID|latest [-o FILE]
+  agent-move prune [--keep-daily N] [--keep-weekly N] [--keep-monthly N] [--dry-run]
+  agent-move verify [--full]
   agent-move vault export [-o FILE] [--no-logins] [--secret-files]
   agent-move vault import FILE [--map OLD=NEW ...]
 
@@ -38,6 +49,19 @@ Commands:
             Current files are moved into the backup folder, not deleted.
 
   vault     Move only your keys, tokens and sign-ins, locked with a password.
+
+Snapshots (backups that store only what changed):
+  A backup folder holds encrypted snapshots of everything an export takes, sign-ins
+  included. The first snapshot reads everything; later ones add only what changed.
+  restore puts a snapshot back through the same steps as import (your current files
+  are backed up first, so "undo" works); with --path it copies only those files or
+  folders (home-relative, e.g. .claude/projects) into --to DIR and changes nothing else.
+  prune keeps the newest snapshot of each of the last 7 days, 4 weeks and 6 months
+  per computer; space is freed by a later prune at least a day after.
+  verify checks every snapshot can be restored; --full also reads all the data.
+  --repo DIR          Backup folder (remembered after "repo init" or the first use)
+  --no-logins         Leave the Claude Code and Codex sign-ins out of the snapshot
+  If the password is lost, the backups can't be opened by anyone.
 
 Vault (keys and sign-ins locked with a password):
   --vault             On export: lock keys, tokens and your Claude/Codex sign-ins in an
@@ -95,6 +119,16 @@ async function main(argv: string[]): Promise<number> {
       'install-extensions': { type: 'boolean', default: false },
       'generate-password': { type: 'boolean', default: false },
       'no-logins': { type: 'boolean', default: false },
+      repo: { type: 'string' },
+      'from-repo': { type: 'string' },
+      'from-snapshot': { type: 'string' },
+      snapshot: { type: 'string' },
+      path: { type: 'string', multiple: true, default: [] },
+      to: { type: 'string' },
+      full: { type: 'boolean', default: false },
+      'keep-daily': { type: 'string' },
+      'keep-weekly': { type: 'string' },
+      'keep-monthly': { type: 'string' },
       'secret-files': { type: 'boolean', default: false },
       map: { type: 'string', multiple: true, default: [] },
       'dry-run': { type: 'boolean', default: false },
@@ -132,6 +166,9 @@ async function main(argv: string[]): Promise<number> {
   };
   const loc = resolveLocations(overrides);
   const log = (m: string) => console.error(m);
+
+  const snap = await snapshotCommand(cmd, positionals.slice(1), values, loc);
+  if (snap !== null) return snap;
 
   switch (cmd ?? 'ui') {
     case 'ui': {
@@ -328,6 +365,167 @@ async function main(argv: string[]): Promise<number> {
       console.log(HELP);
       return 1;
   }
+}
+
+type Values = Record<string, string | boolean | string[] | undefined>;
+
+/** Snapshot commands; null when `cmd` isn't one. */
+async function snapshotCommand(cmd: string | undefined, args: string[], values: Values, loc: Locations): Promise<number | null> {
+  const s = await import('./snapshot/snapshot.js');
+  const r = await import('./snapshot/repo.js');
+  const str = (k: string) => (typeof values[k] === 'string' ? (values[k] as string) : undefined);
+  const repoDir = async (given?: string): Promise<string> => {
+    const dir = given ?? str('repo') ?? (await s.rememberedRepo(loc.home));
+    if (!dir) throw new Error('Which backup folder? Give --repo DIR, or create one with "agent-move repo init DIR".');
+    return path.resolve(expandHome(dir));
+  };
+  const password = async () => {
+    const env = process.env.AGENT_MOVE_PASSWORD;
+    if (env) return env;
+    const pw = await askHidden('Backup folder password: ');
+    if (!pw) throw new Error('The password is needed to open the backup folder.');
+    return pw;
+  };
+  const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+  const maps = () => ((values.map as string[]) ?? []).map(parseMapping);
+
+  if (cmd === 'repo') {
+    if (args[0] === 'init') {
+      if (!args[1]) throw new Error('Usage: agent-move repo init DIR');
+      const dir = path.resolve(expandHome(args[1]));
+      console.log('Choose a password for the backup folder. Without it the backups can\'t be opened by anyone, so write it down.');
+      const pw = await newVaultPassword(!!values['generate-password']);
+      await r.initRepo(dir, pw);
+      await s.rememberRepo(loc.home, dir);
+      console.log(`Created a backup folder in ${dir}. Take the first snapshot with "agent-move snapshot".`);
+      return 0;
+    }
+    if (args[0] === 'passwd') {
+      const dir = await repoDir();
+      const old = await password();
+      console.log('New password:');
+      const pw = await newVaultPassword(!!values['generate-password']);
+      await r.changeRepoPassword(dir, old, pw);
+      console.log('Password changed. The backups themselves were not rewritten.');
+      return 0;
+    }
+    throw new Error('Usage: agent-move repo init DIR | repo passwd');
+  }
+  if (cmd === 'snapshot') {
+    const dir = await repoDir();
+    const started = Date.now();
+    const res = await s.takeSnapshot(dir, loc, {
+      password: await password(),
+      claude: !values['no-claude'],
+      codex: !values['no-codex'],
+      dev: !values['no-dev'],
+      logins: !values['no-logins'],
+      log: (m) => console.error(m),
+      signal: cancelOnCtrlC(),
+    });
+    await s.rememberRepo(loc.home, dir);
+    const st = res.stats;
+    console.log(`\nSnapshot ${res.id}: ${st.files} files, ${mb(st.bytes)}; ${st.unchangedFiles} unchanged; added ${mb(st.newBytes)} in ${Math.round((Date.now() - started) / 1000)}s.`);
+    for (const w of res.warnings) console.log(`Warning: ${w}`);
+    return 0;
+  }
+  if (cmd === 'snapshots') {
+    const repo = await r.openRepo(await repoDir(), await password());
+    const list = await s.listSnapshots(repo);
+    if (!list.length) console.log('No snapshots yet.');
+    for (const x of list) console.log(`${x.id}  ${new Date(x.createdAt).toLocaleString()}  ${x.host}  ${x.stats.files} files, ${mb(x.stats.bytes)} (added ${mb(x.stats.newBytes)})`);
+    return 0;
+  }
+  if (cmd === 'restore' || (cmd === 'import' && str('from-repo'))) {
+    const dir = await repoDir(str('from-repo'));
+    const ref = cmd === 'restore' ? args[0] : str('snapshot');
+    const pw = await password();
+    const paths = (values.path as string[]) ?? [];
+    if (paths.length) {
+      const to = path.resolve(expandHome(str('to') ?? `agent-move-restore-${new Date().toISOString().slice(0, 10)}`));
+      const res = await s.restorePaths(dir, ref, paths, to, { password: pw, signal: cancelOnCtrlC() });
+      console.log(`Copied ${res.written.length} file(s) from snapshot ${res.snapshot} into ${to}. Your current files were not changed.`);
+      return 0;
+    }
+    const base = {
+      maps: maps(),
+      backup: !values['no-backup'],
+      allowRunning: !!values.force,
+      claude: !values['no-claude'],
+      codex: !values['no-codex'],
+      dev: !values['no-dev'],
+      installExtensions: !!values['install-extensions'],
+      log: (m: string) => console.error(m),
+      password: pw,
+    };
+    const preview = await s.restoreSnapshot(dir, ref, loc, { ...base, dryRun: true });
+    console.log(`Snapshot ${preview.snapshot.id} from ${preview.snapshot.host}, ${new Date(preview.snapshot.createdAt).toLocaleString()}\n`);
+    printPlan(preview.plan, true);
+    if (values['dry-run']) return 0;
+    if (!values.yes) {
+      if (!process.stdin.isTTY) throw new Error('Refusing to restore without confirmation. Re-run with --yes.');
+      const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+      const answer = (await rl.question(`\nReplace your current files with this snapshot?${base.backup ? ' (they are backed up first)' : ''} [y/N] `)).trim();
+      rl.close();
+      if (!/^y(es)?$/i.test(answer)) {
+        console.log('Cancelled.');
+        return 1;
+      }
+    }
+    let res;
+    try {
+      res = await s.restoreSnapshot(dir, ref, loc, { ...base, dryRun: false, signal: cancelOnCtrlC() });
+    } catch (e) {
+      if (e instanceof AgentsRunningError) {
+        for (const a of e.running) console.error(`  running: ${a.command} (pid ${a.pid})`);
+      }
+      throw e;
+    }
+    console.log(`\nRestored ${res.filesWritten} file(s) from snapshot ${res.snapshot.id}.`);
+    for (const w of res.warnings) console.log(`Warning: ${w}`);
+    if (res.backupDir) console.log(`Your earlier files are in ${res.backupDir}; "agent-move undo" puts them back.`);
+    return 0;
+  }
+  if (cmd === 'export' && str('from-snapshot')) {
+    const out = path.resolve(expandHome(str('out') ?? `agent-move-${str('from-snapshot')}.agentmove.tgz`));
+    const res = await s.exportFromSnapshot(await repoDir(), str('from-snapshot'), out, { password: await password(), signal: cancelOnCtrlC() });
+    console.log(`Wrote ${res.out} from snapshot ${res.snapshot}. Its vault password is the backup folder's password.`);
+    return 0;
+  }
+  if (cmd === 'prune') {
+    const n = (k: string, d: number) => {
+      const v = str(k);
+      if (v === undefined) return d;
+      const x = Number(v);
+      if (!Number.isInteger(x) || x < 0) throw new Error(`--${k} needs a whole number.`);
+      return x;
+    };
+    const keep = { daily: n('keep-daily', s.DEFAULT_KEEP.daily), weekly: n('keep-weekly', s.DEFAULT_KEEP.weekly), monthly: n('keep-monthly', s.DEFAULT_KEEP.monthly) };
+    const res = await s.prune(await repoDir(), { password: await password(), keep, dryRun: !!values['dry-run'], log: (m) => console.error(m) });
+    if (values['dry-run']) {
+      console.log(`Would remove ${res.forgotten.length} snapshot(s) and keep ${res.kept.length}.`);
+      for (const id of res.forgotten) console.log(`  remove ${id}`);
+      return 0;
+    }
+    console.log(`Removed ${res.forgotten.length} snapshot(s), kept ${res.kept.length}. Freed ${mb(res.bytesFreed)}; ${res.packsMarked} pack(s) will be freed by a cleanup a day or more from now.`);
+    return 0;
+  }
+  if (cmd === 'verify') {
+    const res = await s.verify(await repoDir(), { password: await password(), full: !!values.full, signal: cancelOnCtrlC() });
+    console.log(`Checked ${res.snapshots} snapshot(s), ${res.piecesChecked} piece(s)${values.full ? ', reading all data' : ''}.`);
+    if (res.ok) {
+      console.log('All snapshots can be restored.');
+      return 0;
+    }
+    for (const id of res.unreadableSnapshots) console.log(`Snapshot ${id}: its file list can't be read.`);
+    if (res.unreadableIndexes.length) console.log(`${res.unreadableIndexes.length} index file(s) can't be read.`);
+    if (res.missingPacks.length) console.log(`${res.missingPacks.length} pack file(s) are missing.`);
+    for (const p of res.problems) {
+      console.log(`Snapshot ${p.snapshot}: ${p.files.length} file(s) can't be restored, e.g. ${p.files.slice(0, 3).join(', ')}`);
+    }
+    return 2;
+  }
+  return null;
 }
 
 function printPlan(plan: ImportPlan, forImport: boolean): void {

@@ -31,3 +31,23 @@ export { selfTest } from './selftest.js';
 export { encryptVault, decryptVault, generatePassword, checkPassword, VaultPasswordError, MIN_PASSWORD_LENGTH, type VaultData } from './vault.js';
 export type { LinkRecord, DevItemRecord } from './manifest.js';
 export { findDevSetup, scrubText, vscodeExtensions, DEV_LABELS, type DevSource, type DevItemId } from './devsetup.js';
+export { initRepo, openRepo, changeRepoPassword, RepoPasswordError, RepoBusyError, REPO_HEADER } from './snapshot/repo.js';
+export {
+  takeSnapshot,
+  listSnapshots,
+  restoreSnapshot,
+  restorePaths,
+  exportFromSnapshot,
+  prune,
+  verify,
+  snapshotsToKeep,
+  rememberRepo,
+  rememberedRepo,
+  DEFAULT_KEEP,
+  type SnapshotSummary,
+  type SnapshotStats,
+  type SnapshotResult,
+  type KeepRule,
+  type PruneResult,
+  type VerifyResult,
+} from './snapshot/snapshot.js';

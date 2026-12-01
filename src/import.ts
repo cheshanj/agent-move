@@ -264,13 +264,26 @@ export async function planImport(manifest: Manifest, loc: Locations, opts: Pick<
   };
 }
 
-export async function importBundle(bundle: string, loc: Locations, opts: ImportOptions): Promise<ImportResult> {
+/**
+ * Something import can read a bundle from other than a bundle file (a snapshot, say).
+ * @internal
+ */
+export interface BundleSource {
+  readManifest(signal?: AbortSignal): Promise<Manifest>;
+  checkVaultPassword(password: string, signal?: AbortSignal): Promise<void>;
+  /** Bytes the unpacked files take. */
+  unpackedSize(): Promise<number>;
+  /** Write every file into a new folder under `parentDir` and check them, as `unpack` does. */
+  unpack(parentDir: string, opts: { onProgress?: ProgressFn; signal?: AbortSignal }): Promise<{ dir: string; manifest: Manifest }>;
+}
+
+export async function importBundle(bundle: string | BundleSource, loc: Locations, opts: ImportOptions): Promise<ImportResult> {
   const log = opts.log ?? (() => {});
   const progress = throttle(opts.onProgress);
   const signal = opts.signal;
   signal?.throwIfAborted();
   // A keys-only bundle (vault export) is small: send it to importVault.
-  if ((await fsp.stat(bundle)).size < 64 * 1024 * 1024) {
+  if (typeof bundle === 'string' && (await fsp.stat(bundle)).size < 64 * 1024 * 1024) {
     const m = await readManifest(bundle, signal);
     if (m.vaultOnly) {
       const plan = await planImport(m, loc, opts);
@@ -284,23 +297,24 @@ export async function importBundle(bundle: string, loc: Locations, opts: ImportO
       return { plan, backupDir: r.backupDir, filesWritten: r.written.length, warnings: r.warnings, backedUp: r.backedUp, fromVault: r.fromVault };
     }
   }
+  const source: BundleSource = typeof bundle === 'string' ? fileSource(bundle) : bundle;
   if (opts.dryRun) {
     // A preview needs only the manifest: read it without unpacking everything.
-    const manifest = await readManifest(bundle, signal);
+    const manifest = await source.readManifest(signal);
     const plan = await planImport(manifest, loc, opts);
     return { plan, backupDir: null, filesWritten: 0, warnings: [], backedUp: [], fromVault: [] };
   }
   // Check what can be checked before the long unpack.
-  if (opts.vaultPassword) await checkVaultPassword(bundle, opts.vaultPassword, signal);
+  if (opts.vaultPassword) await source.checkVaultPassword(opts.vaultPassword, signal);
   if (!opts.allowRunning) {
     const running = await findRunningAgents({ strict: true });
     if (running.length) throw new AgentsRunningError(running);
   }
   await sweepStaleUnpacks(loc.home);
   // The unpacked files are at least as large as the compressed bundle.
-  await requireFreeSpace(loc.home, (await fsp.stat(bundle)).size, 'unpack the bundle');
+  await requireFreeSpace(loc.home, await source.unpackedSize(), 'unpack the bundle');
   // Unpack next to the destination (same drive), so files can be moved into place instead of copied.
-  const { dir, manifest } = await unpack(bundle, { onProgress: opts.onProgress, signal, parentDir: loc.home });
+  const { dir, manifest } = await source.unpack(loc.home, { onProgress: opts.onProgress, signal });
   const warnings: string[] = [];
   let backupDir: string | null = null;
   const backedUp: string[] = [];
@@ -547,7 +561,7 @@ async function removeQuietly(p: string): Promise<void> {
   await fsp.rm(p, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }).catch(() => {});
 }
 
-const UNPACK_OWNER = '.agent-move-owner.json';
+export const UNPACK_OWNER = '.agent-move-owner.json';
 
 /**
  * Remove unpack folders left by an import that was killed. Only folders with the exact name
@@ -574,7 +588,7 @@ async function sweepStaleUnpacks(home: string): Promise<void> {
   }
 }
 
-function isAlive(pid: number): boolean {
+export function isAlive(pid: number): boolean {
   if (pid === process.pid) return true;
   try {
     process.kill(pid, 0);
@@ -884,6 +898,15 @@ async function moveFile(src: string, dest: string): Promise<void> {
   } catch {
     await copyFile(src, dest);
   }
+}
+
+function fileSource(bundle: string): BundleSource {
+  return {
+    readManifest: (signal) => readManifest(bundle, signal),
+    checkVaultPassword: (pw, signal) => checkVaultPassword(bundle, pw, signal),
+    unpackedSize: async () => (await fsp.stat(bundle)).size,
+    unpack: (parentDir, o) => unpack(bundle, { ...o, parentDir }),
+  };
 }
 
 /** Read just the manifest from a bundle (it may be the first or the last entry). */
