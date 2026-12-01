@@ -63,6 +63,19 @@ export interface ExportOptions {
   dev?: boolean;
   /** With `vault`: write only the vault (keys, tokens, sign-ins), no settings or history. Small and quick. */
   vaultOnly?: boolean;
+  /**
+   * Where the files go instead of a bundle file (used by snapshots). `out` is then ignored.
+   * @internal
+   */
+  sink?: BundleSink;
+}
+
+/** Receives the bundle's files in order, then the manifest. */
+export interface BundleSink {
+  add(rel: string, abs: string, size: number, mtime: Date, mode: number, signal?: AbortSignal, /** A copy made for this export (not the original file). */ staged?: boolean): Promise<{ sha256: string; error?: undefined } | { error: string; sha256?: undefined }>;
+  finish(manifest: Manifest): Promise<void>;
+  /** Called when the export fails or is cancelled after the first add. */
+  abort(): Promise<void>;
 }
 
 export interface ExportResult {
@@ -115,6 +128,7 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
   /** Bundle path -> source file, for files packed directly from the source. */
   const direct = new Map<string, string>();
   let wroteOut = false;
+  let sinkStarted = false;
   let written: Promise<void> | undefined;
   let pack: tar.Pack | undefined;
   const links: LinkRecord[] = [];
@@ -361,6 +375,26 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     const files: BundleFile[] = [];
     const bytesTotal = list.reduce((a, f) => a + f.size, 0);
     let bytesDone = 0;
+    if (opts.sink) {
+      const sink = opts.sink;
+      sinkStarted = true;
+      progress({ phase: 'pack', done: 0, total: list.length, bytesDone, bytesTotal });
+      for (const [i, f] of list.entries()) {
+        signal?.throwIfAborted();
+        progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone, bytesTotal });
+        const r = await sink.add(f.rel, f.abs, f.size, f.mtime, f.mode, signal, isInside(f.abs, stage));
+        if (r.error) errors.push({ path: f.rel, message: r.error });
+        else files.push({ path: f.rel, size: f.size, sha256: r.sha256! });
+        bytesDone += f.size;
+      }
+      if (errors.length) warnings.push(`${errors.length} file(s) or folder(s) could not be read; the snapshot is incomplete.`);
+      manifest.files = files;
+      signal?.throwIfAborted();
+      await sink.finish(manifest);
+      sinkStarted = false;
+      progress({ phase: 'pack', done: list.length, total: list.length, bytesDone: bytesTotal, bytesTotal });
+      return { out: '', manifest, skipped };
+    }
     await fsp.mkdir(path.dirname(outAbs), { recursive: true });
     // A new file ('wx' fails if it exists), owner-only before any data goes in.
     await fsp.writeFile(partAbs, '', { flag: 'wx', mode: 0o600 });
@@ -394,6 +428,7 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     wroteOut = false;
     return { out: outAbs, manifest, skipped };
   } catch (e) {
+    if (sinkStarted) await opts.sink!.abort().catch(() => {});
     if (wroteOut) {
       // Let the output stream settle (open/close) first, or the file can reappear after removal.
       pack?.destroy();
@@ -639,7 +674,7 @@ async function writeBuf(dest: string, data: Buffer): Promise<void> {
  * Stream one file into the archive as an entry of exactly `size` bytes, hashing what is written.
  * A file that grows meanwhile is cut at `size`; one that shrinks or fails is padded and reported.
  */
-async function addEntry(
+export async function addEntry(
   pack: tar.Pack,
   name: string,
   abs: string,

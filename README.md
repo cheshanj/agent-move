@@ -107,6 +107,38 @@ Use `--no-history` to leave out conversation history and keep only setup and mem
 
 `CLAUDE_CONFIG_DIR` and `CODEX_HOME` are respected, or pass `--claude-dir` / `--codex-dir`.
 
+## Snapshots (backups that store only what changed)
+
+Exporting again and again makes a full-size file each time. Snapshots keep everything an
+export takes (history, settings, developer setup and, unless `--no-logins`, your sign-ins)
+in one encrypted backup folder, and each snapshot after the first stores only what changed.
+
+```sh
+agent-move repo init E:\agent-move-repo   # once; choose a password and write it down
+agent-move snapshot                         # the first reads everything, later ones are quick
+agent-move snapshots                        # list them
+agent-move verify --full                    # prove they can be restored
+agent-move restore latest                   # put one back (your current files are backed up first)
+agent-move restore latest --path .claude/projects --to ./restored   # copy some files out only
+agent-move import --from-repo E:\agent-move-repo                   # set up a new computer from it
+agent-move export --from-snapshot latest -o move.tgz                # make a classic bundle
+agent-move prune                            # keep 7 daily, 4 weekly, 6 monthly per computer
+```
+
+- Files are cut into pieces at content-defined points (about 1 MB), so a long chat that grew
+  adds only its new pieces. Pieces are compressed, encrypted with AES-256-GCM and stored in
+  packs of about 64 MB. The password unlocks a random master key (scrypt); changing the
+  password (`agent-move repo passwd`) doesn't rewrite the backups.
+- Nothing in the folder is readable without the password, including file names. **If the
+  password is lost, the backups can't be opened by anyone.**
+- Files are written once and never changed; a snapshot exists only once its file list is
+  written, so a crash or Ctrl+C never damages earlier snapshots. Cleanup is two-phase: unused
+  packs are marked and deleted by a later `prune` at least a day after.
+- A restore uses the same steps as `import`: the running-app check, a backup of what is there
+  now (so `undo` works), path rewriting with `--map`, and rollback if anything fails.
+- Keep the backup folder on a local or USB drive for now; a cloud-synced folder can copy a
+  file while it is half-written.
+
 ## Path rewriting
 
 Claude Code and Codex remember absolute project paths (trusted folders, history
@@ -154,7 +186,19 @@ agent-move import  FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup] [-
 agent-move vault export [-o FILE] [--generate-password] [--no-logins] [--secret-files]
 agent-move vault import FILE      # unlock only the keys and sign-ins
 agent-move undo    [BACKUP_DIR]   # put back what was there before the last import
+
+agent-move repo init DIR | repo passwd
+agent-move snapshot  [--repo DIR] [--no-claude] [--no-codex] [--no-dev] [--no-logins]
+agent-move snapshots [--repo DIR]
+agent-move restore   [ID|latest] [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
+agent-move restore   [ID|latest] --path PATH ... [--to DIR]
+agent-move import    --from-repo DIR [--snapshot ID] [--map OLD=NEW ...]
+agent-move export    --from-snapshot ID|latest [-o FILE]
+agent-move prune     [--keep-daily N] [--keep-weekly N] [--keep-monthly N] [--dry-run]
+agent-move verify    [--full]
 ```
+
+Set `AGENT_MOVE_PASSWORD` to give a password without being asked (for scripts and schedules).
 
 ## Use as a library
 
