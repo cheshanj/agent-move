@@ -115,7 +115,9 @@ test('snapshot, change, snapshot again, and restore either one through import', 
     assert.equal(await fs.readFile(path.join(home, '.claude', 'projects', '-home-me-app', 's1.jsonl'), 'utf8'), await fs.readFile(path.join(old, '.claude', 'projects', '-home-me-app', 's1.jsonl'), 'utf8'));
     // Project paths point at the new home folder.
     const cj = JSON.parse(await fs.readFile(path.join(home, '.claude.json'), 'utf8'));
-    assert.ok(Object.keys(cj.projects).includes(path.join(home, 'app')));
+    const newProj = path.join(home, 'app');
+    // Claude Code keys projects with forward slashes on Windows.
+    assert.deepEqual(Object.keys(cj.projects), [process.platform === 'win32' ? newProj.replace(/\\/g, '/') : newProj]);
 
     const r2 = await restoreSnapshot(repoDir, 'latest', resolveLocations({ home }, {}), { ...importOpts, password: PW });
     assert.equal(await fs.readFile(path.join(home, '.claude', 'CLAUDE.md'), 'utf8'), '# memory v2\n');
