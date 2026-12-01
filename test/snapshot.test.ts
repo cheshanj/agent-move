@@ -362,3 +362,51 @@ async function dirSize(dir: string): Promise<number> {
   for (const f of await walkFiles(dir)) n += (await fs.stat(f)).size;
   return n;
 }
+
+test('review fixes: old snapshots after a password change, script modes, links in the output folder, safe prune stop', async () => {
+  const root = await tmp();
+  try {
+    const old = await machine(root);
+    const hook = path.join(old, '.claude', 'hooks', 'run.sh');
+    await write(hook, '#!/bin/sh\necho hi\n');
+    await fs.chmod(hook, 0o755);
+    const repoDir = path.join(root, 'repo');
+    await initRepo(repoDir, PW, SMALL);
+    const loc = resolveLocations({ home: old }, {});
+    const s1 = await takeSnapshot(repoDir, loc, { password: PW });
+    const PW2 = 'another long password here';
+    await changeRepoPassword(repoDir, PW, PW2);
+
+    // A snapshot from before the change still restores, sign-ins included.
+    const home = path.join(root, 'new');
+    await restoreSnapshot(repoDir, s1.id, resolveLocations({ home }, {}), { ...importOpts, password: PW2 });
+    assert.match(await fs.readFile(path.join(home, '.claude', '.credentials.json'), 'utf8'), /login-token-1/);
+    if (process.platform !== 'win32') assert.equal((await fs.stat(path.join(home, '.claude', 'hooks', 'run.sh'))).mode & 0o777, 0o755);
+    const picked = await restorePaths(repoDir, s1.id, ['.claude/settings.json'], path.join(root, 'p'), { password: PW2 });
+    assert.deepEqual(picked.written, ['.claude/settings.json']);
+    // A bundle made from it opens with the current password.
+    const out = path.join(root, 'b.tgz');
+    await exportFromSnapshot(repoDir, s1.id, out, { password: PW2 });
+    const home2 = path.join(root, 'new2');
+    await importBundle(out, resolveLocations({ home: home2 }, {}), { ...importOpts, vaultPassword: PW2 });
+    assert.match(await fs.readFile(path.join(home2, '.codex', 'auth.json'), 'utf8'), /codex-login-2/);
+
+    // A link inside the output folder is refused, and nothing goes through it.
+    const outDir = path.join(root, 'out');
+    const live = path.join(root, 'live-claude');
+    await fs.mkdir(live, { recursive: true });
+    await fs.mkdir(outDir, { recursive: true });
+    await fs.symlink(live, path.join(outDir, '.claude'), 'junction');
+    await assert.rejects(restorePaths(repoDir, s1.id, ['.claude'], outDir, { password: PW2 }), /link/);
+    assert.deepEqual(await fs.readdir(live), []);
+
+    // Cleanup that stops on a damaged index removes no snapshots.
+    await takeSnapshot(repoDir, loc, { password: PW2 });
+    const idx = (await fs.readdir(path.join(repoDir, 'index')))[0]!;
+    await fs.writeFile(path.join(repoDir, 'index', idx), 'garbage');
+    await assert.rejects(prune(repoDir, { password: PW2, keep: { daily: 0, weekly: 0, monthly: 0 }, graceMs: 0 }), /can't be read/);
+    assert.equal((await fs.readdir(path.join(repoDir, 'snapshots'))).length, 2);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

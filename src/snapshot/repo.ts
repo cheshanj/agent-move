@@ -230,7 +230,7 @@ export class Repo {
     readonly dir: string,
     readonly header: Header,
     /** @internal */ readonly masterKey: Buffer,
-    /** The password, for the bundle vault inside each snapshot. @internal */ readonly password: string,
+    /** The password the folder was opened with. @internal */ readonly password: string,
   ) {
     const salt = Buffer.from(header.repoId, 'hex');
     this.encKey = Buffer.from(crypto.hkdfSync('sha256', masterKey, salt, 'agent-move encryption', 32));
@@ -240,6 +240,14 @@ export class Repo {
   get chunker(): ChunkerParams {
     return this.header.chunker;
   }
+  /**
+   * The password for the bundle vault inside each snapshot. It comes from the master key, not
+   * your password, so snapshots stay readable after the password is changed.
+   */
+  get vaultPassword(): string {
+    return Buffer.from(crypto.hkdfSync('sha256', this.masterKey, Buffer.from(this.header.repoId, 'hex'), 'agent-move snapshot vault', 32)).toString('hex');
+  }
+
   get packSize(): number {
     return this.header.packSize;
   }

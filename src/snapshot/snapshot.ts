@@ -17,7 +17,7 @@ import type { Manifest } from '../manifest.js';
 import { throttle, type ProgressFn } from '../progress.js';
 import { windowsNameProblem } from '../rules.js';
 import { currentStyle } from '../rewrite.js';
-import { decryptVault, VAULT_FILE } from '../vault.js';
+import { decryptVault, encryptVault, VAULT_FILE } from '../vault.js';
 import { VERSION } from '../version.js';
 import { Chunker } from './chunker.js';
 import { openRepo, writeAtomic, type LoadedIndex, type PieceLocation, type Repo } from './repo.js';
@@ -330,7 +330,7 @@ export async function takeSnapshot(repoDir: string, loc: Locations, opts: Snapsh
       codex: opts.codex ?? true,
       history: true,
       dev: opts.dev ?? true,
-      vault: { password: opts.password, logins: opts.logins ?? true, secretFiles: true },
+      vault: { password: repo.vaultPassword, logins: opts.logins ?? true, secretFiles: true },
       sink: writer,
       ...(opts.log ? { log: opts.log } : {}),
       ...(opts.onProgress ? { onProgress: opts.onProgress } : {}),
@@ -369,6 +369,8 @@ async function writeEntry(repo: Repo, index: LoadedIndex, e: SnapshotEntry, dest
     await fh.close();
   }
   if (n !== e.size || hash.digest('hex') !== e.sha256) throw new Error(`${e.path}: restored content doesn't match the snapshot`);
+  // Keep executable hooks and scripts executable, as a bundle's tar entries do.
+  if (process.platform !== 'win32' && e.mode) await fsp.chmod(dest, e.mode & 0o777);
 }
 
 /** A snapshot as something import can read, like a bundle file. */
@@ -438,7 +440,7 @@ export async function restoreSnapshot(repoDir: string, ref: string | undefined, 
   const release = await repo.lock('shared', 'a restore');
   try {
     const doc = await readSnapshot(repo, await resolveSnapshotId(repo, ref));
-    const r = await importBundle(snapshotSource(repo, doc), loc, { ...importOpts, vaultPassword: password });
+    const r = await importBundle(snapshotSource(repo, doc), loc, { ...importOpts, vaultPassword: repo.vaultPassword });
     return { ...r, snapshot: { id: doc.id, createdAt: doc.createdAt, host: doc.host, hostId: doc.hostId, stats: doc.stats } };
   } finally {
     await release();
@@ -477,7 +479,7 @@ export async function restorePaths(
     const vaultEntry = doc.entries.find((e) => e.path === VAULT_FILE);
     const originals = new Map<string, Buffer>();
     if (vaultEntry) {
-      const v = await decryptVault(await readEntry(repo, index, vaultEntry, opts.signal), opts.password);
+      const v = await decryptVault(await readEntry(repo, index, vaultEntry, opts.signal), repo.vaultPassword);
       for (const [bp, b64] of Object.entries(v.files)) originals.set(bp, Buffer.from(b64, 'base64'));
     }
     const written: string[] = [];
@@ -487,8 +489,8 @@ export async function restorePaths(
       if (!isSafeEntryPath(hp) || seen.has(hp)) return;
       seen.add(hp);
       const dest = path.join(out, ...hp.split('/'));
+      await makeDirsNoLinks(out, path.dirname(dest));
       if (data) {
-        await fsp.mkdir(path.dirname(dest), { recursive: true });
         await fsp.writeFile(dest, data, { flag: 'wx', mode: 0o600 });
       } else await writeEntry(repo, index, e!, dest, opts.signal);
       written.push(hp);
@@ -508,6 +510,22 @@ export async function restorePaths(
   }
 }
 
+/**
+ * Create `dir` (inside `root`) one folder at a time, refusing any link or junction on the way, so
+ * files never land somewhere else, such as your live ~/.claude, through a link in the output folder.
+ */
+async function makeDirsNoLinks(root: string, dir: string): Promise<void> {
+  const parts = path.relative(root, dir).split(path.sep).filter(Boolean);
+  let at = root;
+  for (const p of ['', ...parts]) {
+    at = p ? path.join(at, p) : at;
+    const st = await fsp.lstat(at).catch(() => null);
+    if (!st) await fsp.mkdir(at, { recursive: !p });
+    else if (st.isSymbolicLink()) throw new Error(`${at} is a link to another place; choose an output folder without links.`);
+    else if (!st.isDirectory()) throw new Error(`${at} isn't a folder.`);
+  }
+}
+
 /** Write a classic bundle file from a snapshot, for handing over or importing elsewhere. */
 export async function exportFromSnapshot(repoDir: string, ref: string | undefined, out: string, opts: { password: string; signal?: AbortSignal }): Promise<{ out: string; snapshot: string }> {
   const repo = await openRepo(repoDir, opts.password);
@@ -524,8 +542,19 @@ export async function exportFromSnapshot(repoDir: string, ref: string | undefine
     done.catch(() => {});
     try {
       const mtime = new Date(doc.createdAt);
+      const manifest: Manifest = JSON.parse(JSON.stringify(doc.manifest)) as Manifest;
       for (const e of doc.entries) {
         opts.signal?.throwIfAborted();
+        if (e.path === VAULT_FILE) {
+          // The bundle's vault opens with your password, not the snapshot's internal one.
+          const v = await encryptVault(await decryptVault(await readEntry(repo, index, e, opts.signal), repo.vaultPassword), opts.password);
+          const f = manifest.files?.find((x) => x.path === VAULT_FILE);
+          if (f) Object.assign(f, { size: v.length, sha256: crypto.createHash('sha256').update(v).digest('hex') });
+          const ve = new tar.ReadEntry(new tar.Header({ path: e.path, mode: 0o600, size: v.length, mtime, type: 'File' }));
+          pack.add(ve);
+          ve.end(v);
+          continue;
+        }
         const entry = new tar.ReadEntry(new tar.Header({ path: e.path, mode: e.mode || 0o644, size: e.size, mtime, type: 'File' }));
         pack.add(entry);
         for (const id of e.pieces) {
@@ -536,7 +565,7 @@ export async function exportFromSnapshot(repoDir: string, ref: string | undefine
         }
         entry.end();
       }
-      const m = Buffer.from(JSON.stringify(doc.manifest, null, 2));
+      const m = Buffer.from(JSON.stringify(manifest, null, 2));
       const me = new tar.ReadEntry(new tar.Header({ path: 'manifest.json', mode: 0o644, size: m.length, mtime, type: 'File' }));
       pack.add(me);
       me.end(m);
@@ -642,6 +671,9 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
     const forgotten = docs.filter((d) => !keep.has(d.id)).map((d) => d.id);
     const result: PruneResult = { forgotten, kept: [...keep].sort(), packsMarked: 0, packsDeleted: 0, packsRewritten: 0, bytesFreed: 0 };
     if (opts.dryRun) return result;
+    // Check the index before removing anything, so a stop leaves the folder as it was.
+    const index = await repo.loadIndex();
+    if (index.unreadable.length) throw new Error(`${index.unreadable.length} index file(s) can't be read. Run "agent-move verify"; cleanup stops so nothing is deleted by mistake.`);
     for (const id of forgotten) {
       await fsp.rm(path.join(repo.dir, 'snapshots', `${id}.snap`), { force: true });
       log(`Removed snapshot ${id}`);
@@ -649,8 +681,6 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
     const used = new Set<string>();
     for (const d of docs) if (keep.has(d.id)) for (const e of d.entries) for (const id of e.pieces) used.add(id);
 
-    const index = await repo.loadIndex();
-    if (index.unreadable.length) throw new Error(`${index.unreadable.length} index file(s) can't be read. Run "agent-move verify"; cleanup stops so nothing is deleted by mistake.`);
     const onDisk = new Map((await repo.listPacks()).map((p) => [p.name, p]));
     const marksFile = path.join(repo.dir, 'prune.json');
     const marks: PruneMarks = await fsp
