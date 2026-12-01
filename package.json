@@ -2,6 +2,7 @@
   "name": "agent-move",
   "version": "0.1.0",
   "description": "Move your Claude Code and Codex CLI setup (settings, memory, skills, session history) to a new computer, without login tokens.",
+  "license": "Apache-2.0",
   "type": "module",
   "main": "dist/src/index.js",
   "exports": {
@@ -13,7 +14,9 @@
   },
   "files": [
     "dist/src",
-    "ui"
+    "ui",
+    "LICENSE",
+    "NOTICE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",

@@ -1,0 +1,13 @@
+agent-move
+Copyright 2026 Cheshan Jayathilaka
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party notices
+-------------------
+
+This product's snapshot storage design is adapted from Kopia
+(https://github.com/kopia/kopia), Copyright the Kopia Authors,
+licensed under the Apache License, Version 2.0. Files that adapt
+Kopia's design or code say so in a header comment and describe
+what was changed.
