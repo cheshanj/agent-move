@@ -369,7 +369,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         const st = await fsp.stat(abs);
         list.push({ rel, abs, size: st.size, mtime: st.mtime, mode: st.mode & 0o777 });
       } catch (e) {
-        errors.push({ path: rel, message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') skipped.push(`${rel} (deleted while reading)`);
+        else errors.push({ path: rel, message: code ?? (e as Error).message });
       }
     }
     const files: BundleFile[] = [];
@@ -383,7 +385,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         signal?.throwIfAborted();
         progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone, bytesTotal });
         const r = await sink.add(f.rel, f.abs, f.size, f.mtime, f.mode, signal, isInside(f.abs, stage));
-        if (r.error) errors.push({ path: f.rel, message: r.error });
+        // A file the app deleted while the snapshot ran (caches, temp files) is simply gone, not an error.
+        if (r.error === 'ENOENT') skipped.push(`${f.rel} (deleted while reading)`);
+        else if (r.error) errors.push({ path: f.rel, message: r.error });
         else files.push({ path: f.rel, size: f.size, sha256: r.sha256! });
         bytesDone += f.size;
       }
@@ -452,7 +456,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       try {
         sized.push({ ...f, size: (await fsp.stat(f.abs)).size });
       } catch (e) {
-        errors.push({ path: `${label}/${f.rel}`, message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') skipped.push(`${tool}: ${f.rel} (deleted while reading)`);
+        else errors.push({ path: `${label}/${f.rel}`, message: code ?? (e as Error).message });
       }
     }
     const snapshotted = new Set<string>();
