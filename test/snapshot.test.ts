@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import { rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -406,6 +407,32 @@ test('review fixes: old snapshots after a password change, script modes, links i
     await fs.writeFile(path.join(repoDir, 'index', idx), 'garbage');
     await assert.rejects(prune(repoDir, { password: PW2, keep: { daily: 0, weekly: 0, monthly: 0 }, graceMs: 0 }), /can't be read/);
     assert.equal((await fs.readdir(path.join(repoDir, 'snapshots'))).length, 2);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test('a file deleted while a snapshot runs is left out without an error', async () => {
+  const root = await tmp();
+  try {
+    const old = await machine(root);
+    const gone = path.join(old, '.codex', 'plugins', 'cache', 'tmp.bin');
+    await write(gone, rand(50_000, 'gone'));
+    const repoDir = path.join(root, 'repo');
+    await initRepo(repoDir, PW, SMALL);
+    let deleted = false;
+    const res = await takeSnapshot(repoDir, resolveLocations({ home: old }, {}), {
+      password: PW,
+      onProgress: (e) => {
+        if (e.phase === 'pack' && !deleted) {
+          deleted = true;
+          rmSync(gone);
+        }
+      },
+    });
+    assert.ok(deleted);
+    assert.ok(!res.warnings.some((w) => w.includes('could not be read')), res.warnings.join('\n'));
+    assert.ok(res.skipped.some((s) => s.includes('deleted while reading')));
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
