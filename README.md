@@ -6,7 +6,11 @@ conversation history. Project paths are rewritten for the new machine. API keys,
 tokens and sign-ins travel only inside an optional **password-locked vault**; without
 one they are left out and you sign in again.
 
+It also keeps **snapshots**: encrypted backups in one folder where each snapshot after
+the first stores only what changed (see [Snapshots](#snapshots-backups-that-store-only-what-changed)).
+
 Works on macOS, Linux and Windows (Node.js 18.17+), including moves between them.
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 ## Quick start
 
