@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- **Backups screen in the app**: create or open a backup folder, take a snapshot, see the
+  list, restore one, check them (`verify --full`) and clean up old ones, without the command
+  line. The app remembers the folder; the password is asked each time and never saved.
+
 ## 0.2.0 (2026-12-05)
 
 ### Added

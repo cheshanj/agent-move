@@ -54,6 +54,7 @@ p { margin: 0 }
 .choices { display: grid; grid-template-columns: 1fr 1fr; gap: 14px }
 .choice { text-align: left; font: inherit; color: inherit; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: 18px; display: grid; gap: 8px; cursor: pointer; align-content: start }
 .choice:hover { border-color: var(--accent) }
+.choice.wide { width: 100%; margin-top: 14px }
 .choice .k { font-size: 12px; color: var(--ink-2) }
 .choice strong { font-size: 17px; font-weight: 600 }
 

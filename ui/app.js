@@ -83,14 +83,17 @@ const S = {
   impResult: null,
   undo: null,
   info: null,
+  bk: { dir: '', password: '', password2: '', creating: false, snaps: null, packBytes: 0, busy: false, result: null, confirmRestore: null, running: null },
 };
 
 const FLOWS = {
+  backup: ['Open the backup folder', 'Snapshots'],
   export: ['Choose what to move', 'Save the file', 'Copy it over'],
   import: ['Open the file', 'Check project folders', 'Finish'],
 };
 const SCREEN_STEP = {
   home: [null, 0], exportPick: ['export', 0], exportRun: ['export', 1], exportDone: ['export', 2],
+  backup: ['backup', 0], backupList: ['backup', 1], backupRun: ['backup', 1],
   importOpen: ['import', 0], importReview: ['import', 1], importRun: ['import', 1], importDone: ['import', 2],
 };
 
@@ -163,7 +166,7 @@ function runningNote(running, forImport) {
 
 function cancelRow() {
   return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
-    <span class="num">${S.screen === 'exportRun' ? 'Cancelling removes the half-written file. Nothing else is touched.' : 'Cancelling puts your current files back as they were.'}</span></div>`;
+    <span class="num">${S.screen === 'exportRun' ? 'Cancelling removes the half-written file. Nothing else is touched.' : S.screen === 'backupRun' ? S.run?.cancelNote || 'Cancelling stops safely. Nothing already saved is lost.' : 'Cancelling puts your current files back as they were.'}</span></div>`;
 }
 
 function cmdRow(text, extra = '') {
@@ -186,6 +189,7 @@ const views = {
         <button class="choice" type="button" data-go="exportPick"><span class="ico">${ic('export', 'lg')}</span><span class="k">On your old computer</span><strong>Move from this computer</strong><span class="muted">Pack your settings, memory, skills and chat history into one file.</span></button>
         <button class="choice" type="button" data-go="importOpen"><span class="ico">${ic('import', 'lg')}</span><span class="k">On your new computer</span><strong>Move to this computer</strong><span class="muted">Open that file here and put everything in the right place.</span></button>
       </div>
+      <button class="choice wide" type="button" data-go="backup"><span class="ico">${ic('shield', 'lg')}</span><span class="k">Any time</span><strong>Backups</strong><span class="muted">Encrypted snapshots that store only what changed. Restore one here, or set up a new computer from them.</span></button>
       ${flowDiagram(null)}
       <div class="stack">
         <span class="label">Found on this computer</span>
@@ -272,6 +276,63 @@ const views = {
       <div class="stack"><span class="label">On the new computer, run</span>${cmdRow('npx agent-move')}<p class="muted" style="font-size:13px">and pick "Move to this computer". You can close this window now.</p></div>`;
   },
 
+  backup() {
+    const b = S.bk;
+    const pwOk = b.password.length >= MIN_PW && (!b.creating || b.password === b.password2);
+    return `
+      <header><h2>${b.creating ? 'Create a backup folder' : 'Open your backup folder'}</h2><p>${b.creating
+        ? 'Pick a folder on a local or USB drive. Everything in it is encrypted with the password you choose here.'
+        : 'Snapshots of your Claude Code, Codex and developer setup, encrypted with your backup password. Each snapshot after the first stores only what changed.'}</p></header>
+      <div class="field stack"><label class="label" for="bk-dir">Backup folder</label>
+        <div class="path">${ic('folder')}<input id="bk-dir" value="${esc(b.dir)}" spellcheck="false" autocomplete="off"></div></div>
+      <div class="stack"><label class="label" for="bk-pw">Password</label>
+        <div class="pwrow"><div class="path">${ic('key')}<input id="bk-pw" type="password" value="${esc(b.password)}" placeholder="Backup password" autocomplete="${b.creating ? 'new-password' : 'current-password'}"></div>
+        ${b.creating ? `<div class="path">${ic('key')}<input id="bk-pw2" type="password" value="${esc(b.password2)}" placeholder="Type it again" autocomplete="new-password"></div>` : ''}</div>
+        ${b.creating ? `<span class="num">At least ${MIN_PW} characters. Save it in your password manager now: if it is lost, nobody can open these backups.</span>` : ''}</div>
+      ${errorNote()}
+      <div class="actions">
+        <button class="btn primary" type="button" id="bk-open" ${pwOk && b.dir && !b.busy ? '' : 'disabled'}>${ic(b.creating ? 'folder' : 'key')}${b.busy ? 'Opening…' : b.creating ? 'Create backup folder' : 'Open'}</button>
+        <button class="btn link" type="button" id="bk-mode">${b.creating ? 'I already have one' : 'Create a new backup folder'}</button>
+        <button class="btn link" type="button" data-go="home">Back</button>
+      </div>`;
+  },
+
+  backupList() {
+    const b = S.bk;
+    const snaps = b.snaps || [];
+    const r = b.result;
+    const latest = snaps[0];
+    const row = (x) => {
+      const confirm = b.confirmRestore === x.id;
+      return `<tr><td>${esc(when(x.createdAt))}</td><td>${esc(x.host)}</td><td class="num">${plural(x.stats.files, 'file')} · ${mb(x.stats.bytes)}</td><td class="num">+${mb(x.stats.newBytes)}</td>
+        <td><button class="btn small ${confirm ? 'primary' : ''}" type="button" data-restore="${esc(x.id)}">${ic('undo')}${confirm ? 'Click again to restore' : 'Restore'}</button></td></tr>`;
+    };
+    return `
+      <header><h2>Snapshots</h2><p>${snaps.length ? `${plural(snaps.length, 'snapshot')}, latest ${esc(when(latest.createdAt))}. The folder uses ${mb(b.packBytes)} in all.` : 'No snapshots yet. Take the first one now: it reads everything once, so it can take 10 minutes or more.'}</p></header>
+      <dl class="facts"><dt>Folder</dt><dd class="mono">${esc(tilde(b.dir))}</dd></dl>
+      ${resultNote(r)}
+      ${errorNote()}
+      <div class="actions">
+        <button class="btn primary" type="button" id="bk-snap">${ic('shield')}Take a snapshot now</button>
+        ${snaps.length ? `<button class="btn" type="button" id="bk-verify">${ic('check')}Check they can be restored</button><button class="btn" type="button" id="bk-prune">${ic('trash')}Clean up old snapshots</button>` : ''}
+      </div>
+      ${snaps.length ? `
+      <div class="tablewrap"><table>
+        <thead><tr><th>Taken</th><th>Computer</th><th>Contents</th><th>Added</th><th></th></tr></thead>
+        <tbody>${snaps.map(row).join('')}</tbody></table></div>
+      <div class="note">${ic('shield')}<span><b>Restore</b> puts that snapshot's files on this computer, with project paths rewritten for it. What is here now is backed up first, so you can undo it from the start screen. Close Claude Code and Codex first. On a new computer, this is how you move everything over.</span></div>` : ''}
+      ${runningNote(b.running, true)}
+      <p class="muted" style="font-size:13px">Clean up keeps the newest snapshot of each of the last 7 days, 4 weeks and 6 months, and frees space on a later clean-up at least a day after.</p>
+      <div class="actions"><button class="btn link" type="button" id="bk-lock">Close this folder</button><button class="btn link" type="button" data-go="home">Back</button></div>`;
+  },
+
+  backupRun() {
+    return `
+      <header><h2>${esc(S.run?.title || 'Working')}</h2><p>${esc(S.run?.sub || '')}</p></header>
+      ${progressBlock()}
+      ${cancelRow()}`;
+  },
+
   importOpen() {
     const b = S.state?.bundles ?? [];
     return `
@@ -283,6 +344,7 @@ const views = {
         .join('')}</div>` : ''}
       <div class="stack"><label class="label" for="bundle-path">Or paste its location</label>
         <div class="path">${ic('folder')}<input id="bundle-path" placeholder="~/Downloads/agent-move-….agentmove.tgz" spellcheck="false" autocomplete="off"><button class="btn small" type="button" id="open-path">Open</button></div></div>
+      <p class="muted" style="font-size:13px">${ic('shield')} Have a backup folder instead? <button class="btn link small" type="button" data-go="backup">Set up from a backup folder</button></p>
       ${errorNote()}
       ${S.imp.busy ? `<p class="muted">Reading the file…</p>` : ''}
       <div class="actions"><button class="btn link" type="button" data-go="home">Back</button></div>`;
@@ -386,6 +448,36 @@ const views = {
   },
 };
 
+function resultNote(r) {
+  if (!r) return '';
+  if (r.kind === 'snapshot') {
+    const st = r.data.stats;
+    return `<div class="note ok">${ic('check')}<span><b>Snapshot taken.</b> ${plural(st.files, 'file')} (${mb(st.bytes)}); ${n(st.unchangedFiles)} unchanged, ${mb(st.newBytes)} added.${
+      r.data.warnings?.length ? `<ul>${r.data.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}</span></div>`;
+  }
+  if (r.kind === 'verify') {
+    const v = r.data;
+    if (v.ok) return `<div class="note ok">${ic('check')}<span><b>All ${plural(v.snapshots, 'snapshot')} can be restored.</b> Every piece was read and checked.</span></div>`;
+    return `<div class="note bad">${ic('alert')}<span><b>Some backups are damaged.</b><ul>${[
+      ...v.unreadableSnapshots.map((id) => `<li>Snapshot ${esc(id)}: its file list can't be read.</li>`),
+      ...(v.unreadableIndexes.length ? [`<li>${plural(v.unreadableIndexes.length, 'index file')} can't be read.</li>`] : []),
+      ...(v.missingPacks.length ? [`<li>${plural(v.missingPacks.length, 'data file')} missing.</li>`] : []),
+      ...v.problems.map((p) => `<li>Snapshot ${esc(p.snapshot)}: ${plural(p.files.length, 'file')} can't be restored, e.g. ${esc(p.files.slice(0, 3).join(', '))}</li>`),
+    ].join('')}</ul>Take a new snapshot now so you have a good one.</span></div>`;
+  }
+  if (r.kind === 'prune') {
+    const p = r.data;
+    return `<div class="note ok">${ic('check')}<span><b>Cleaned up.</b> Removed ${plural(p.forgotten.length, 'old snapshot')} and kept ${n(p.kept.length)}. Freed ${mb(p.bytesFreed)}${p.packsMarked ? `; more space is freed by a clean-up a day or more from now` : ''}.</span></div>`;
+  }
+  if (r.kind === 'restore') {
+    const d = r.data;
+    return `<div class="note ok">${ic('check')}<span><b>Restored the snapshot from ${esc(when(d.snapshot.createdAt))}.</b> ${plural(d.filesWritten, 'file')} written${d.fromVault?.length ? ', keys and sign-ins included' : ''}.${
+      d.backupDir && d.backedUp?.length ? ` What was here before is in <span class="mono">${esc(tilde(d.backupDir))}</span>; "Undo an import" on the start screen puts it back.` : ''}${
+      d.warnings?.length ? `<ul>${d.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}</span></div>`;
+  }
+  return '';
+}
+
 function needNote(plan, free) {
   const est = plan.estimate;
   const need = est ? est.writeBytes + est.backupBytes : 0;
@@ -484,7 +576,8 @@ const PHASE = { collect: 'Collecting', pack: 'Packing', unpack: 'Opening the fil
 const TOOL = { claude: 'Claude Code', codex: 'Codex' };
 function progressText(e) {
   if (!e) return 'Starting…';
-  const what = [PHASE[e.phase] || e.phase, e.tool && TOOL[e.tool]].filter(Boolean).join(' ');
+  const phase = S.run?.phaseNames?.[e.phase] || PHASE[e.phase] || e.phase;
+  const what = [phase, e.tool && TOOL[e.tool]].filter(Boolean).join(' ');
   const count = e.total > 1 ? ` · ${n(e.done)} of ${plural(e.total, 'file')}` : '';
   const bytes = e.bytesTotal ? ` · ${mb(e.bytesDone || 0)} of ${mb(e.bytesTotal)}` : '';
   return what + count + bytes + eta(e);
@@ -648,6 +741,73 @@ async function doImport(allowRunning = false) {
   }
 }
 
+function bkBody(extra = {}) {
+  return { dir: S.bk.dir, password: S.bk.password, ...extra };
+}
+
+async function bkOpen() {
+  const b = S.bk;
+  b.busy = true;
+  S.error = null;
+  render();
+  try {
+    const res = await api(b.creating ? '/api/repo/init' : '/api/repo/open', bkBody());
+    b.dir = res.dir;
+    b.creating = false;
+    b.password2 = '';
+    const list = b.snaps === null || res.snapshots.length ? res : await api('/api/repo/open', bkBody());
+    Object.assign(b, { snaps: list.snapshots, packBytes: list.packBytes || 0, running: list.running || null, busy: false });
+    S.state.repo = b.dir;
+    go('backupList');
+  } catch (err) {
+    b.busy = false;
+    S.error = err.message;
+    render();
+  }
+}
+
+async function bkRefresh() {
+  const res = await api('/api/repo/open', bkBody());
+  Object.assign(S.bk, { snaps: res.snapshots, packBytes: res.packBytes || 0, running: res.running || null });
+}
+
+const BK_JOBS = {
+  snapshot: { path: '/api/repo/snapshot', title: 'Taking a snapshot', sub: 'Only what changed since the last snapshot is stored. The first one reads everything and can take 10 minutes or more.', cancelNote: 'Cancelling stops safely. Earlier snapshots are not touched.', phaseNames: { collect: 'Reading', pack: 'Saving' } },
+  verify: { path: '/api/repo/verify', title: 'Checking the backups', sub: 'Every piece of every snapshot is read, decrypted and checked.', cancelNote: 'Cancelling only stops the check.', phaseNames: { unpack: 'Checked' }, body: { full: true } },
+  prune: { path: '/api/repo/prune', title: 'Cleaning up', sub: 'Removing old snapshots and the space only they used.', cancelNote: '' },
+  restore: { path: '/api/repo/restore', title: 'Restoring the snapshot', sub: 'Backing up what is here now, then writing the files from the snapshot.', cancelNote: 'Cancelling puts your current files back as they were.', phaseNames: { unpack: 'Reading the snapshot' } },
+};
+
+async function bkJob(kind, extra = {}) {
+  const j = BK_JOBS[kind];
+  S.bk.result = null;
+  S.bk.confirmRestore = null;
+  try {
+    const { job } = await api(j.path, bkBody({ ...(j.body || {}), ...extra }));
+    S.run = { last: null, job, title: j.title, sub: j.sub, cancelNote: j.cancelNote, phaseNames: j.phaseNames };
+    go('backupRun');
+    const data = await follow(job, onProgress);
+    S.bk.result = { kind, data };
+  } catch (err) {
+    if (err.name === 'AbortError') S.info = kind === 'restore' ? 'The restore was cancelled. Your files are as they were before.' : 'Stopped. Nothing already saved was changed.';
+    else if (err.name === 'AgentsRunningError') {
+      S.bk.running = err.running;
+      S.error = 'Close Claude Code and Codex, then press Restore again.';
+    } else if (err.name === 'NotEnoughSpaceError') S.error = `This drive is too full. It needs about ${mb(err.needed)} and ${mb(err.free)} is free.`;
+    else S.error = err.message;
+  }
+  const keep = { error: S.error, info: S.info };
+  try {
+    await bkRefresh();
+    if (kind === 'restore') S.state.backups = (await api('/api/state')).backups;
+  } catch {
+    /* keep the old list */
+  }
+  S.screen = 'backupList';
+  Object.assign(S, keep);
+  render();
+}
+
 async function copy(text, btn) {
   try {
     await navigator.clipboard.writeText(text);
@@ -691,10 +851,22 @@ document.addEventListener('click', async (e) => {
   }
   if (t.dataset.go) {
     if (t.dataset.go === 'undoPick') S.undo = null;
+    if (t.dataset.go === 'backup') {
+      if (S.bk.snaps && S.bk.password) return go('backupList');
+      S.bk.dir ||= S.state?.repo || S.state?.repoSuggestion || '';
+      S.bk.creating = !S.state?.repo;
+    }
     return go(t.dataset.go);
   }
   if (t.dataset.copy !== undefined) return copy(t.dataset.copy, t);
   if (t.dataset.reveal) return api('/api/reveal', { path: t.dataset.reveal }).catch(() => {});
+  if (t.dataset.restore) {
+    if (S.bk.confirmRestore !== t.dataset.restore) {
+      S.bk.confirmRestore = t.dataset.restore;
+      return render();
+    }
+    return bkJob('restore', { id: t.dataset.restore });
+  }
   if (t.dataset.bundle) return openBundle(t.dataset.bundle, t.dataset.bundle.split(/[\\/]/).pop(), false);
   if (t.dataset.undo) {
     try {
@@ -729,6 +901,21 @@ document.addEventListener('click', async (e) => {
       t.disabled = true;
       t.textContent = 'Cancelling…';
       return api(`/api/jobs/${S.run.job}/cancel`, {}).catch(() => {});
+    case 'bk-open':
+      return bkOpen();
+    case 'bk-mode':
+      S.bk.creating = !S.bk.creating;
+      S.error = null;
+      return render();
+    case 'bk-snap':
+      return bkJob('snapshot');
+    case 'bk-verify':
+      return bkJob('verify');
+    case 'bk-prune':
+      return bkJob('prune');
+    case 'bk-lock':
+      Object.assign(S.bk, { password: '', password2: '', snaps: null, result: null, confirmRestore: null });
+      return go('backup');
     case 'drop':
       return $('#picker').click();
     case 'open-path': {
@@ -791,10 +978,19 @@ document.addEventListener('input', (e) => {
     if (hint) hint.textContent = pwHint(S.exp);
   }
   if (e.target.id === 'vault-pw') S.imp.vaultPassword = e.target.value;
+  if (['bk-dir', 'bk-pw', 'bk-pw2'].includes(e.target.id)) {
+    const k = { 'bk-dir': 'dir', 'bk-pw': 'password', 'bk-pw2': 'password2' }[e.target.id];
+    S.bk[k] = e.target.id === 'bk-dir' ? e.target.value.trim() : e.target.value;
+    const b = S.bk;
+    const ok = b.password.length >= MIN_PW && (!b.creating || b.password === b.password2) && !!b.dir;
+    const btn = $('#bk-open');
+    if (btn) btn.disabled = !ok;
+  }
   if (e.target.dataset.row !== undefined) onRowEdit(+e.target.dataset.row, e.target.value);
 });
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && e.target.id === 'bundle-path') $('#open-path')?.click();
+  if (e.key === 'Enter' && ['bk-pw', 'bk-pw2'].includes(e.target.id) && !$('#bk-open')?.disabled) $('#bk-open').click();
 });
 document.addEventListener('dragover', (e) => {
   if (S.screen !== 'importOpen') return;

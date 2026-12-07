@@ -24,6 +24,8 @@ import type { ProgressEvent } from '../progress.js';
 import { listBackups, restoreBackup } from '../restore.js';
 import type { Mapping } from '../rewrite.js';
 import { VERSION } from '../version.js';
+import { initRepo, openRepo, RepoBusyError, RepoPasswordError } from '../snapshot/repo.js';
+import { listSnapshots, prune, rememberedRepo, rememberRepo, restoreSnapshot, takeSnapshot, verify } from '../snapshot/snapshot.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Static files live in <package>/ui; this file compiles to <package>/dist/src/ui/server.js. */
@@ -103,6 +105,14 @@ export async function freeBytes(p: string): Promise<number | null> {
       dir = up;
     }
   }
+}
+
+async function sizeOfPacks(dir: string): Promise<number> {
+  let total = 0;
+  for (const d of await fsp.readdir(path.join(dir, 'packs')).catch(() => [] as string[]))
+    for (const f of await fsp.readdir(path.join(dir, 'packs', d)).catch(() => [] as string[]))
+      total += (await fsp.stat(path.join(dir, 'packs', d, f)).catch(() => ({ size: 0 }))).size;
+  return total;
 }
 
 async function findBundles(dirs: string[]): Promise<{ path: string; size: number; mtime: string }[]> {
@@ -220,7 +230,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
   const defaultOutDir = fs.existsSync(downloads) ? downloads : loc.home;
 
   function startJob(run: (onProgress: (e: ProgressEvent) => void, signal: AbortSignal) => Promise<unknown>): string {
-    if (busy) throw new HttpError(409, 'Another export or import is still running.');
+    if (busy) throw new HttpError(409, 'Another job (export, import, snapshot or check) is still running.');
     busy = true;
     const job: Job = { id: crypto.randomBytes(8).toString('hex'), events: [], finished: false, listeners: new Set(), abort: new AbortController() };
     jobs.set(job.id, job);
@@ -264,6 +274,20 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     return p;
   }
 
+  function repoDir(b: Record<string, unknown>): string {
+    return path.resolve(expandHome(str(b.dir, 'backup folder'), loc.home));
+  }
+
+  async function openRepoOr400(dir: string, b: Record<string, unknown>) {
+    try {
+      return await openRepo(dir, str(b.password, 'password'));
+    } catch (e) {
+      if (e instanceof RepoPasswordError) throw new HttpError(400, "That password doesn't open this backup folder.");
+      if (e instanceof RepoBusyError) throw new HttpError(409, e.message);
+      throw new HttpError(400, (e as Error).message);
+    }
+  }
+
   function parseMaps(v: unknown): Mapping[] {
     if (!Array.isArray(v)) return [];
     return v
@@ -292,7 +316,67 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       bundles: await findBundles([downloads, process.cwd(), loc.home, path.join(loc.home, 'Desktop')]),
       backups: (await listBackups(loc)).slice(0, 5),
       running: await findRunningAgents(),
+      repo: (await rememberedRepo(loc.home)) ?? null,
+      repoSuggestion: process.platform === 'win32' && fs.existsSync('E:\\') ? 'E:\\agent-move-repo' : path.join(loc.home, 'agent-move-repo'),
     }),
+
+    // ---- Snapshots (backup folder) ----
+    'POST /api/repo/init': async (b) => {
+      const dir = repoDir(b);
+      const password = str(b.password, 'password');
+      try {
+        checkPassword(password);
+        await initRepo(dir, password);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+      await rememberRepo(loc.home, dir);
+      return { dir, snapshots: [] };
+    },
+    'POST /api/repo/open': async (b) => {
+      const dir = repoDir(b);
+      const repo = await openRepoOr400(dir, b);
+      await rememberRepo(loc.home, dir);
+      return { dir, snapshots: (await listSnapshots(repo)).reverse(), packBytes: await sizeOfPacks(repo.dir), running: await findRunningAgents() };
+    },
+    'POST /api/repo/snapshot': async (b) => {
+      const dir = repoDir(b);
+      const password = str(b.password, 'password');
+      await openRepoOr400(dir, b);
+      return {
+        job: startJob(async (onProgress, signal) => {
+          const r = await takeSnapshot(dir, loc, { password, logins: bool(b.logins, true), dev: bool(b.dev, true), onProgress, signal, log });
+          return { id: r.id, stats: r.stats, warnings: r.warnings };
+        }),
+      };
+    },
+    'POST /api/repo/verify': async (b) => {
+      const dir = repoDir(b);
+      const password = str(b.password, 'password');
+      await openRepoOr400(dir, b);
+      return { job: startJob((onProgress, signal) => verify(dir, { password, full: bool(b.full, true), onProgress, signal })) };
+    },
+    'POST /api/repo/prune': async (b) => {
+      const dir = repoDir(b);
+      const password = str(b.password, 'password');
+      await openRepoOr400(dir, b);
+      return { job: startJob(async () => prune(dir, { password, log })) };
+    },
+    'POST /api/repo/restore': async (b) => {
+      const dir = repoDir(b);
+      const password = str(b.password, 'password');
+      const id = str(b.id, 'snapshot');
+      await openRepoOr400(dir, b);
+      return {
+        job: startJob(async (onProgress, signal) => {
+          const r = await restoreSnapshot(dir, id, loc, {
+            password, maps: [], dryRun: false, backup: true, claude: true, codex: true, dev: bool(b.dev, true),
+            allowRunning: bool(b.allowRunning, false), onProgress, signal, log,
+          });
+          return { snapshot: r.snapshot, backupDir: r.backupDir, backedUp: r.backedUp, filesWritten: r.filesWritten, warnings: r.warnings, fromVault: r.fromVault };
+        }),
+      };
+    },
 
     'POST /api/export': async (b) => {
       let out = path.resolve(expandHome(str(b.out, 'save location'), loc.home));

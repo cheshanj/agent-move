@@ -130,3 +130,52 @@ test('local app: token and host checks, then export, plan, import and undo over 
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('local app: backup folder create, open, snapshot, restore and check over HTTP', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-ui-'));
+  const home = path.join(root, 'home');
+  const repoDir = path.join(root, 'repo');
+  const rules = path.join(home, '.claude', 'CLAUDE.md');
+  await write(rules, 'first rules');
+  await write(path.join(home, '.claude.json'), JSON.stringify({ projects: {} }));
+  await write(path.join(home, '.codex', 'config.toml'), 'model = "x"\n');
+
+  const a = await startUi({ loc: resolveLocations({ home }, {}), port: 0, open: false, idleExitMs: 0 });
+  try {
+    const base = `http://127.0.0.1:${a.port}`;
+    const post = (p: string, body: unknown) =>
+      fetch(base + p, { method: 'POST', headers: { 'content-type': 'application/json', 'x-agent-move-token': a.token }, body: JSON.stringify(body) });
+    const password = 'correct horse battery';
+
+    assert.equal((await post('/api/repo/init', { dir: repoDir, password: 'short' })).status, 400);
+    assert.equal((await post('/api/repo/init', { dir: repoDir, password })).status, 200);
+    const state = await (await fetch(base + '/api/state', { headers: { 'x-agent-move-token': a.token } })).json();
+    assert.equal(state.repo, path.resolve(repoDir));
+
+    assert.equal((await post('/api/repo/open', { dir: repoDir, password: 'wrong password!!' })).status, 400);
+
+    const s1 = await (await post('/api/repo/snapshot', { dir: repoDir, password })).json();
+    const done1 = await waitJob(base, a.token, s1.job);
+    assert.equal(done1.type, 'done', JSON.stringify(done1.data));
+    assert.ok(done1.data.id);
+
+    const opened = await (await post('/api/repo/open', { dir: repoDir, password })).json();
+    assert.equal(opened.snapshots.length, 1);
+    assert.ok(opened.packBytes > 0);
+
+    await fs.writeFile(rules, 'changed rules');
+    const r = await (await post('/api/repo/restore', { dir: repoDir, password, id: done1.data.id, allowRunning: true })).json();
+    const restored = await waitJob(base, a.token, r.job);
+    assert.equal(restored.type, 'done', JSON.stringify(restored.data));
+    assert.equal(await fs.readFile(rules, 'utf8'), 'first rules');
+    assert.ok(restored.data.backupDir);
+
+    const v = await (await post('/api/repo/verify', { dir: repoDir, password, full: true })).json();
+    assert.equal((await waitJob(base, a.token, v.job)).type, 'done');
+    const pr = await (await post('/api/repo/prune', { dir: repoDir, password })).json();
+    assert.equal((await waitJob(base, a.token, pr.job)).type, 'done');
+  } finally {
+    await a.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
