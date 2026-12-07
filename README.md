@@ -116,6 +116,7 @@ Use `--no-history` to leave out conversation history and keep only setup and mem
 Exporting again and again makes a full-size file each time. Snapshots keep everything an
 export takes (history, settings, developer setup and, unless `--no-logins`, your sign-ins)
 in one encrypted backup folder, and each snapshot after the first stores only what changed.
+In the app (`npx agent-move`), click **Backups**; the commands below do the same.
 
 ```sh
 agent-move repo init E:\agent-move-repo   # once; choose a password and write it down
