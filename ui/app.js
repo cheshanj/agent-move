@@ -165,6 +165,7 @@ function runningNote(running, forImport) {
 }
 
 function cancelRow() {
+  if (S.run?.noCancel) return '';
   return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
     <span class="num">${S.screen === 'exportRun' ? 'Cancelling removes the half-written file. Nothing else is touched.' : S.screen === 'backupRun' ? S.run?.cancelNote || 'Cancelling stops safely. Nothing already saved is lost.' : 'Cancelling puts your current files back as they were.'}</span></div>`;
 }
@@ -314,7 +315,8 @@ const views = {
       ${errorNote()}
       <div class="actions">
         <button class="btn primary" type="button" id="bk-snap">${ic('shield')}Take a snapshot now</button>
-        ${snaps.length ? `<button class="btn" type="button" id="bk-verify">${ic('check')}Check they can be restored</button><button class="btn" type="button" id="bk-prune">${ic('trash')}Clean up old snapshots</button>` : ''}
+        <button class="btn" type="button" id="bk-verify">${ic('check')}Check they can be restored</button>
+        ${snaps.length ? `<button class="btn" type="button" id="bk-prune">${ic('trash')}Clean up old snapshots</button>` : ''}
       </div>
       ${snaps.length ? `
       <div class="tablewrap"><table>
@@ -463,7 +465,7 @@ function resultNote(r) {
       ...(v.unreadableIndexes.length ? [`<li>${plural(v.unreadableIndexes.length, 'index file')} can't be read.</li>`] : []),
       ...(v.missingPacks.length ? [`<li>${plural(v.missingPacks.length, 'data file')} missing.</li>`] : []),
       ...v.problems.map((p) => `<li>Snapshot ${esc(p.snapshot)}: ${plural(p.files.length, 'file')} can't be restored, e.g. ${esc(p.files.slice(0, 3).join(', '))}</li>`),
-    ].join('')}</ul>Take a new snapshot now so you have a good one.</span></div>`;
+    ].join('')}</ul>Don't rely on this folder. Make a new backup folder on another drive and take a snapshot there, so you have a good copy, before you delete anything here.</span></div>`;
   }
   if (r.kind === 'prune') {
     const p = r.data;
@@ -774,7 +776,7 @@ async function bkRefresh() {
 const BK_JOBS = {
   snapshot: { path: '/api/repo/snapshot', title: 'Taking a snapshot', sub: 'Only what changed since the last snapshot is stored. The first one reads everything and can take 10 minutes or more.', cancelNote: 'Cancelling stops safely. Earlier snapshots are not touched.', phaseNames: { collect: 'Reading', pack: 'Saving' } },
   verify: { path: '/api/repo/verify', title: 'Checking the backups', sub: 'Every piece of every snapshot is read, decrypted and checked.', cancelNote: 'Cancelling only stops the check.', phaseNames: { unpack: 'Checked' }, body: { full: true } },
-  prune: { path: '/api/repo/prune', title: 'Cleaning up', sub: 'Removing old snapshots and the space only they used.', cancelNote: '' },
+  prune: { path: '/api/repo/prune', title: 'Cleaning up', sub: 'Removing old snapshots and the space only they used. This can\'t be stopped part way, but it is quick.', noCancel: true },
   restore: { path: '/api/repo/restore', title: 'Restoring the snapshot', sub: 'Backing up what is here now, then writing the files from the snapshot.', cancelNote: 'Cancelling puts your current files back as they were.', phaseNames: { unpack: 'Reading the snapshot' } },
 };
 
@@ -784,7 +786,7 @@ async function bkJob(kind, extra = {}) {
   S.bk.confirmRestore = null;
   try {
     const { job } = await api(j.path, bkBody({ ...(j.body || {}), ...extra }));
-    S.run = { last: null, job, title: j.title, sub: j.sub, cancelNote: j.cancelNote, phaseNames: j.phaseNames };
+    S.run = { last: null, job, title: j.title, sub: j.sub, cancelNote: j.cancelNote, phaseNames: j.phaseNames, noCancel: j.noCancel };
     go('backupRun');
     const data = await follow(job, onProgress);
     S.bk.result = { kind, data };
