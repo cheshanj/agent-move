@@ -1,6 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { copyTree, exists, timestamp } from './fsutil.js';
+import { copyTree, exists, retryBusy, timestamp } from './fsutil.js';
 import { BACKUP_INFO, type BackupInfo } from './import.js';
 import type { Locations } from './locations.js';
 
@@ -70,13 +70,17 @@ export async function restoreBackup(backupDir: string, opts: RestoreOptions = {}
     const replaced = path.join(parent, `${base}.agent-move-replaced-${ts}`);
     const saved = path.join(backupDir, t.name);
     let stagedByMove = false;
+    // Nothing was there before and nothing is there now (the import stopped before reaching it):
+    // nothing to do. Don't even touch the folder, which may be on a network share that's offline.
+    if (!t.existed && !(await exists(t.path))) continue;
+    const rename = (a: string, b: string) => retryBusy(() => fsp.rename(a, b));
     try {
       await fsp.mkdir(parent, { recursive: true });
       // 1. Stage the backup next to the target. A rollback moves it (no extra space needed).
       if (t.existed) {
         if (opts.move) {
           try {
-            await fsp.rename(saved, staged);
+            await rename(saved, staged);
             stagedByMove = true;
           } catch {
             await copyTree(saved, staged);
@@ -85,13 +89,13 @@ export async function restoreBackup(backupDir: string, opts: RestoreOptions = {}
       }
       // 2. Rename the current files out of the way (same folder: a rename, never copy-then-delete).
       const hadCurrent = await exists(t.path);
-      if (hadCurrent) await fsp.rename(t.path, replaced);
+      if (hadCurrent) await rename(t.path, replaced);
       // 3. Rename the staged backup into place; on failure put the current files back.
       if (t.existed) {
         try {
-          await fsp.rename(staged, t.path);
+          await rename(staged, t.path);
         } catch (e) {
-          if (hadCurrent) await fsp.rename(replaced, t.path).catch(() => {});
+          if (hadCurrent) await rename(replaced, t.path).catch(() => {});
           throw e;
         }
       }
@@ -113,7 +117,7 @@ export async function restoreBackup(backupDir: string, opts: RestoreOptions = {}
   }
   if (failed.length)
     throw new Error(
-      `Could not restore ${failed.join(', ')}. A file there is probably in use: close Claude Code and Codex and try again.` +
+      `Could not restore ${failed.join(', ')}. A file there is probably in use: close Claude Code, Codex and the ChatGPT app (and any terminal or editor open in those folders), then try again. If it still fails, restart the computer and run the undo first.` +
         (restored.length ? ` Already restored: ${restored.join(', ')}.` : ''),
     );
   if (opts.move) await fsp.writeFile(infoPath, JSON.stringify({ ...info, usedAt: new Date().toISOString() }, null, 2));

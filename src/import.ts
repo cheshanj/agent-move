@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { parse as parseToml } from 'smol-toml';
-import { copyFile, copyTree, exists, sha256File, sizeOf, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
+import { copyFile, copyTree, exists, renameOver, sha256File, sizeOf, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
 import { remapDbPaths } from './sqlite.js';
 import { findRunningAgents, type RunningAgent } from './processes.js';
 import { restoreBackup } from './restore.js';
@@ -894,7 +894,7 @@ function isInsidePath(p: string, dir: string): boolean {
 async function moveFile(src: string, dest: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   try {
-    await fsp.rename(src, dest);
+    await renameOver(src, dest);
   } catch {
     await copyFile(src, dest);
   }
@@ -1104,7 +1104,7 @@ export async function importVault(
       const existed = await exists(dest);
       await fsp.mkdir(backupDir, { recursive: true });
       if (existed) {
-        await fsp.copyFile(dest, path.join(backupDir, name));
+        await copyFile(dest, path.join(backupDir, name));
         result.backedUp.push(dest);
       }
       info.targets.push({ name, path: dest, existed });
