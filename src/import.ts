@@ -7,7 +7,8 @@ import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { parse as parseToml } from 'smol-toml';
 import { copyFile, copyTree, exists, renameOver, sha256File, sizeOf, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
-import { remapDbPaths } from './sqlite.js';
+import { mergeDb, remapDbPaths } from './sqlite.js';
+import { incomingChatIsNewer, mergeJsonlText, mergeKind, type MergeKind } from './merge.js';
 import { findRunningAgents, type RunningAgent } from './processes.js';
 import { restoreBackup } from './restore.js';
 import type { Locations } from './locations.js';
@@ -52,6 +53,12 @@ export interface ImportOptions {
   dev?: boolean;
   /** Install the bundle's VS Code extensions with the `code` command, if it is there. Default: false. */
   installExtensions?: boolean;
+  /**
+   * Replace chats, prompt history and Codex's databases with the bundle's copies instead of
+   * merging them with what this computer has. Default: false (merge: chats here are kept, the
+   * bundle's are added, and where both have the same chat the newer one wins).
+   */
+  replace?: boolean;
 }
 
 export class AgentsRunningError extends Error {
@@ -399,7 +406,7 @@ export async function importBundle(bundle: string | BundleSource, loc: Locations
           guard.skip(link);
           continue;
         }
-        const w = await writeTransformed(f.abs, dest, rw, true);
+        const w = await writeTransformed(f.abs, dest, rw, true, opts.replace ? null : mergeKind(tool, rel));
         if (w) warnings.push(`${tool === 'claude' ? '~/.claude' : tool === 'codex' ? '~/.codex' : '~'}/${rel}: ${w}`);
         filesWritten++;
       }
@@ -721,12 +728,53 @@ export function fillBlanksToml(incoming: string, existing: string): string {
 }
 
 /** Copy one file, rewriting paths inside it. Returns a warning if something couldn't be done. */
-async function writeTransformed(src: string, dest: string, rw: PathRewriter, consume = false): Promise<string | void> {
+async function writeTransformed(src: string, dest: string, rw: PathRewriter, consume = false, merge: MergeKind | null = null): Promise<string | void> {
   try {
+    if (merge && (await exists(dest))) return await mergeInto(src, dest, rw, merge);
     return await writeTransformedInner(src, dest, rw, consume);
   } finally {
     // The unpacked copy is no longer needed; free the space as we go.
     if (consume) await fsp.rm(src, { force: true }).catch(() => {});
+  }
+}
+
+/** Combine a file from the bundle with the one already here (see merge.ts). */
+async function mergeInto(src: string, dest: string, rw: PathRewriter, kind: MergeKind): Promise<string | void> {
+  if (kind === 'chat') {
+    // The same conversation on both computers: keep whichever has the latest message.
+    if (await incomingChatIsNewer(src, dest)) return writeTransformedInner(src, dest, rw, true);
+    return;
+  }
+  if (kind === 'lines') {
+    let incoming = src;
+    if (!rw.isEmpty) {
+      incoming = `${src}.agent-move-rw`;
+      await transformJsonl(src, incoming, (v) => rw.rewriteJson(v, false));
+    }
+    try {
+      const merged = mergeJsonlText(await fsp.readFile(dest, 'utf8'), await fsp.readFile(incoming, 'utf8'));
+      const tmp = `${dest}.agent-move-tmp`;
+      await writeFile(tmp, merged);
+      await renameOver(tmp, dest);
+    } finally {
+      if (incoming !== src) await fsp.rm(incoming, { force: true }).catch(() => {});
+    }
+    return;
+  }
+  // A database: merge the bundle's rows into this computer's copy. Its -wal is part of its data
+  // here, so it stays; the bundle's sidecars are read with it and then dropped, so they are never
+  // placed next to this computer's database.
+  try {
+    if (!rw.isEmpty) {
+      const r = await remapDbPaths(src, rw);
+      if (!r.ok) return `kept this computer's copy: the bundle's copy could not be read (${r.reason})`;
+    }
+    const m = await mergeDb(dest, src);
+    if (!m.ok) return `kept this computer's copy; the bundle's rows could not be added (${m.reason})`;
+    if (m.skippedTables.length)
+      return `merged (${m.added} added, ${m.updated} updated); kept this computer's rows in ${m.skippedTables.join(', ')} (no key to match rows by)`;
+  } finally {
+    for (const ext of ['-wal', '-shm', '-journal']) await fsp.rm(src + ext, { force: true }).catch(() => {});
   }
 }
 

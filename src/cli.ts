@@ -25,6 +25,7 @@ Usage:
   agent-move inspect FILE
   agent-move import FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
                          [--no-claude] [--no-codex] [--no-dev] [--install-extensions]
+                         [--replace]
   agent-move undo [BACKUP_DIR]
 
   agent-move repo init DIR          Create a backup folder (asks for its password)
@@ -82,6 +83,9 @@ Options:
                       settings, VS Code settings and extension list, shell and PowerShell
                       profiles (included by default; private keys travel only in the vault)
   --install-extensions On import: install the VS Code extensions with the "code" command
+  --replace           On import: replace chats, prompt history and Codex's databases with the
+                      bundle's copies. By default they are merged: chats on this computer are
+                      kept, the bundle's are added, and for the same chat the newer one wins
   --map OLD=NEW       Rewrite paths under OLD to NEW (repeatable). The old home folder
                       is always mapped to this computer's home folder.
   --dry-run           Show the plan without writing anything
@@ -117,6 +121,7 @@ async function main(argv: string[]): Promise<number> {
       vault: { type: 'boolean', default: false },
       'no-dev': { type: 'boolean', default: false },
       'install-extensions': { type: 'boolean', default: false },
+      replace: { type: 'boolean', default: false },
       'generate-password': { type: 'boolean', default: false },
       'no-logins': { type: 'boolean', default: false },
       repo: { type: 'string' },
@@ -250,6 +255,7 @@ async function main(argv: string[]): Promise<number> {
         codex: !values['no-codex'],
         dev: !values['no-dev'],
         installExtensions: values['install-extensions'],
+        replace: !!values.replace,
         backup: !values['no-backup'],
         allowRunning: values.force,
         log,
@@ -263,7 +269,7 @@ async function main(argv: string[]): Promise<number> {
       if (!values.yes) {
         if (!process.stdin.isTTY) throw new Error('Refusing to import without confirmation. Re-run with --yes.');
         const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-        const answer = (await rl.question('\nImport now? Existing files with the same names are replaced. [y/N] ')).trim();
+        const answer = (await rl.question('\nImport now? Settings with the same names are replaced; chats are merged (use --replace to replace them too). [y/N] ')).trim();
         rl.close();
         if (!/^y(es)?$/i.test(answer)) {
           console.log('Cancelled.');
@@ -358,6 +364,7 @@ async function main(argv: string[]): Promise<number> {
       const res = await restoreBackup(dir);
       console.log(`Restored: ${res.restored.join(', ')}`);
       console.log(`The files that were there are kept in ${res.setAsideDir}`);
+      if (res.leftInUse.length) console.log(`Left as they were because they're in use: ${res.leftInUse.slice(0, 5).join(', ')}${res.leftInUse.length > 5 ? ` and ${res.leftInUse.length - 5} more` : ''}`);
       return 0;
     }
     default:
@@ -455,6 +462,7 @@ async function snapshotCommand(cmd: string | undefined, args: string[], values: 
       codex: !values['no-codex'],
       dev: !values['no-dev'],
       installExtensions: !!values['install-extensions'],
+      replace: !!values.replace,
       log: (m: string) => console.error(m),
       password: pw,
     };

@@ -467,6 +467,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const allowRunning = bool(b.allowRunning, false);
       const dev = bool(b.dev, true);
       const installExtensions = bool(b.installExtensions, false);
+      const replace = bool(b.replace, false);
       const vaultPassword = typeof b.vaultPassword === 'string' && b.vaultPassword ? b.vaultPassword : undefined;
       // Check the password up front (the vault is stored first, so this is quick).
       if (vaultPassword) {
@@ -478,7 +479,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       }
       return {
         job: startJob('import', async (onProgress, signal) => {
-          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, dev, installExtensions, allowRunning, onProgress, signal, log, ...(vaultPassword ? { vaultPassword } : {}) });
+          const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, dev, installExtensions, replace, allowRunning, onProgress, signal, log, ...(vaultPassword ? { vaultPassword } : {}) });
           return { backupDir: res.backupDir, backedUp: res.backedUp, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings, fromVault: res.fromVault, extensionsInstalled: res.extensionsInstalled ?? [] };
         }),
       };

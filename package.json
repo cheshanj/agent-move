@@ -21,7 +21,7 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/rewrite.test.js dist/test/roundtrip.test.js dist/test/library.test.js dist/test/engine.test.js dist/test/lessons.test.js dist/test/realworld.test.js dist/test/review.test.js dist/test/links.test.js dist/test/vault.test.js dist/test/devsetup.test.js dist/test/hardening.test.js dist/test/fable.test.js dist/test/snapshot.test.js dist/test/ui.test.js dist/test/readonly.test.js",
+    "test": "npm run build && node --test dist/test/rewrite.test.js dist/test/roundtrip.test.js dist/test/library.test.js dist/test/engine.test.js dist/test/lessons.test.js dist/test/realworld.test.js dist/test/review.test.js dist/test/links.test.js dist/test/vault.test.js dist/test/devsetup.test.js dist/test/hardening.test.js dist/test/fable.test.js dist/test/snapshot.test.js dist/test/ui.test.js dist/test/readonly.test.js dist/test/merge.test.js",
     "prepare": "npm run build"
   },
   "engines": {

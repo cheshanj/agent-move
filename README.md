@@ -166,6 +166,16 @@ folder names, `cwd` in each session). On import:
 
 The import preview lists every project and flags paths that don't exist on the new computer.
 
+### Importing onto a computer that already has chats
+
+Import merges chats instead of replacing them:
+- Chats that only exist on this computer are kept, and chats that only exist in the bundle are added.
+- When both have the same chat, the copy with the latest message wins.
+- Prompt history (`history.jsonl`) and Codex's session index get the lines from both, without duplicates.
+- Codex's databases (`state_*.sqlite`, `thread_history_*.sqlite`) are merged row by row. Rows only here are kept, rows only in the bundle are added, and for the same row the newer one (by its `updated_at`) wins. Merging needs Node.js 22.5 or later; on older versions, this computer's databases are kept.
+
+Settings files (`settings.json`, `config.toml`, `CLAUDE.md`, `AGENTS.md`, skills) are replaced by the bundle's copies, and the old ones go into the undo backup. Pass `--replace`, or tick "Replace the chats on this computer" in the app, to replace chats and history too.
+
 ## Safety
 
 - Import refuses to run while Claude Code or Codex is open (they could overwrite or lock files), including the Codex desktop app. If the process list can't be read, it refuses too. Close them first, or pass `--force`.

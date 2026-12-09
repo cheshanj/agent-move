@@ -1,6 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { copyTree, exists, retryBusy, timestamp } from './fsutil.js';
+import { copyFile, copyTree, exists, retryBusy, timestamp } from './fsutil.js';
 import { BACKUP_INFO, type BackupInfo } from './import.js';
 import type { Locations } from './locations.js';
 
@@ -35,6 +35,8 @@ export interface RestoreResult {
   restored: string[];
   /** Where the files that were in place before the restore were moved. Nothing is deleted. */
   setAsideDir: string;
+  /** Files left as they were because something kept them open (see restoreInPlace). */
+  leftInUse: string[];
 }
 
 export interface RestoreOptions {
@@ -62,6 +64,7 @@ export async function restoreBackup(backupDir: string, opts: RestoreOptions = {}
   const aside = path.join(backupDir, `replaced-${ts}`);
   const restored: string[] = [];
   const failed: string[] = [];
+  const leftInUse: string[] = [];
   for (const t of info.targets) {
     if (t.restoredAt) continue; // moved back by an earlier rollback that stopped part-way
     const parent = path.dirname(t.path);
@@ -89,7 +92,24 @@ export async function restoreBackup(backupDir: string, opts: RestoreOptions = {}
       }
       // 2. Rename the current files out of the way (same folder: a rename, never copy-then-delete).
       const hadCurrent = await exists(t.path);
-      if (hadCurrent) await rename(t.path, replaced);
+      if (hadCurrent) {
+        try {
+          await rename(t.path, replaced);
+        } catch (e) {
+          // A background program keeps something in the folder open (on Windows, Codex's sandbox
+          // service holds ~/.codex/.sandbox even with the app closed), so the folder can't be
+          // swapped. Put the backup back file by file instead, leaving the busy files alone.
+          if (!t.existed || !BUSY.has((e as NodeJS.ErrnoException).code ?? '') || !(await isRealDir(t.path)) || !(await isRealDir(staged))) throw e;
+          await restoreInPlace(staged, t.path, path.join(aside, t.name), leftInUse);
+          await fsp.rm(staged, { recursive: true, force: true }).catch(() => {});
+          restored.push(t.path);
+          if (stagedByMove) {
+            t.restoredAt = new Date().toISOString();
+            await fsp.writeFile(infoPath, JSON.stringify(info, null, 2));
+          }
+          continue;
+        }
+      }
       // 3. Rename the staged backup into place; on failure put the current files back.
       if (t.existed) {
         try {
@@ -121,5 +141,52 @@ export async function restoreBackup(backupDir: string, opts: RestoreOptions = {}
         (restored.length ? ` Already restored: ${restored.join(', ')}.` : ''),
     );
   if (opts.move) await fsp.writeFile(infoPath, JSON.stringify({ ...info, usedAt: new Date().toISOString() }, null, 2));
-  return { restored, setAsideDir: aside };
+  return { restored, setAsideDir: aside, leftInUse };
+}
+
+const BUSY = new Set(['EBUSY', 'EPERM', 'EACCES']);
+
+async function isRealDir(p: string): Promise<boolean> {
+  const st = await fsp.lstat(p).catch(() => null);
+  return !!st && st.isDirectory() && !st.isSymbolicLink();
+}
+
+/**
+ * Make folder `dest` match `src` without moving `dest` itself: what's in dest and not in src, and
+ * every file about to be replaced, is moved into `aside` (nothing is deleted); then src's files are
+ * copied in. Links are moved and recreated as links, never followed. An entry that's in use is
+ * left as it was and listed in `leftInUse`; a file from the backup that can't be put back fails.
+ */
+export async function restoreInPlace(src: string, dest: string, aside: string, leftInUse: string[]): Promise<void> {
+  const moveAside = async (name: string) => {
+    await fsp.mkdir(aside, { recursive: true });
+    await retryBusy(() => fsp.rename(path.join(dest, name), path.join(aside, name)));
+  };
+  const want = new Set(await fsp.readdir(src));
+  for (const name of await fsp.readdir(dest)) {
+    if (want.has(name)) continue;
+    await moveAside(name).catch(() => leftInUse.push(path.join(dest, name)));
+  }
+  for (const name of want) {
+    const s = path.join(src, name);
+    const d = path.join(dest, name);
+    if ((await isRealDir(s)) && (await isRealDir(d))) {
+      await restoreInPlace(s, d, path.join(aside, name), leftInUse);
+      continue;
+    }
+    if (await fsp.lstat(d).catch(() => null)) {
+      try {
+        await moveAside(name);
+      } catch {
+        const ss = await fsp.lstat(s);
+        const ds = await fsp.lstat(d);
+        if (ss.isFile() && ds.isFile()) {
+          // Can't be moved, but maybe overwritten (still the same contents if it's in use).
+          await copyFile(s, d).catch(() => leftInUse.push(d));
+        } else leftInUse.push(d);
+        continue;
+      }
+    }
+    await copyTree(s, d);
+  }
 }
