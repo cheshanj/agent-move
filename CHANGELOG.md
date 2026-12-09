@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 (2026-12-09)
 
 ### Fixed
 - Cancelling a save could hang for ever when it was in the middle of a large file, leaving the
