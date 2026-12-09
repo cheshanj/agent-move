@@ -58,9 +58,60 @@ export async function walk(root: string, skip: (rel: string, isDir: boolean) => 
   return out;
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const BUSY = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
+
+/**
+ * Run a file operation, retrying a few times (about 3 s in all) when Windows reports the file as
+ * busy or locked. Antivirus, the search indexer and apps that just closed often hold a file for a
+ * moment. On other systems these errors are not temporary, so it runs once.
+ */
+export async function retryBusy<T>(fn: () => Promise<T>, tries = process.platform === 'win32' ? 6 : 1): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (i >= tries - 1 || !BUSY.has((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await sleep(100 * 2 ** i);
+    }
+  }
+}
+
+/**
+ * Make a read-only file writable so it can be replaced. Git keeps its object files read-only, and
+ * Windows refuses to overwrite or rename over them (EPERM). Returns whether it changed anything.
+ */
+export async function clearReadOnly(p: string): Promise<boolean> {
+  try {
+    const st = await fsp.lstat(p);
+    if (!st.isFile() || st.mode & 0o200) return false;
+    await fsp.chmod(p, st.mode | 0o200);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Retry once after clearing read-only on `dest` when the first try was refused. */
+async function overReadOnly<T>(dest: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if ((code === 'EPERM' || code === 'EACCES') && (await clearReadOnly(dest))) return fn();
+    throw e;
+  }
+}
+
+/** Copy a file, replacing a read-only file at dest and riding out a briefly locked one. */
 export async function copyFile(src: string, dest: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  await fsp.copyFile(src, dest);
+  await retryBusy(() => overReadOnly(dest, () => fsp.copyFile(src, dest)));
+}
+
+/** Rename a file into place, replacing a read-only file at dest and riding out a briefly locked one. */
+export async function renameOver(src: string, dest: string): Promise<void> {
+  await retryBusy(() => overReadOnly(dest, () => fsp.rename(src, dest)));
 }
 
 /**
@@ -95,15 +146,12 @@ export async function copyTree(src: string, dest: string): Promise<void> {
     for (const name of await fsp.readdir(src)) await copyTree(path.join(src, name), path.join(dest, name));
     return;
   }
-  if (st.isFile()) {
-    await fsp.mkdir(path.dirname(dest), { recursive: true });
-    await fsp.copyFile(src, dest);
-  }
+  if (st.isFile()) await copyFile(src, dest);
 }
 
 export async function writeFile(dest: string, data: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  await fsp.writeFile(dest, data);
+  await retryBusy(() => overReadOnly(dest, () => fsp.writeFile(dest, data)));
 }
 
 /**
@@ -144,7 +192,7 @@ export async function transformJsonl(src: string, dest: string, fn: (v: unknown)
       },
       fs.createWriteStream(tmp, { encoding: 'utf8' }),
     );
-    await fsp.rename(tmp, dest);
+    await renameOver(tmp, dest);
   } catch (e) {
     await fsp.rm(tmp, { force: true }).catch(() => {});
     throw e;

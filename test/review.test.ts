@@ -120,7 +120,8 @@ test("a leftover -wal on the new computer doesn't replace the imported database"
     await fs.copyFile(destDb + '-wal', path.join(root, 'saved-wal'));
     live.close();
     await fs.copyFile(path.join(root, 'saved-wal'), destDb + '-wal');
-    await importBundle(bundle, resolveLocations({ home: path.join(root, 'new') }, {}), { ...opts, claude: false });
+    // (With --replace: a merge keeps this computer's database, -wal included.)
+    await importBundle(bundle, resolveLocations({ home: path.join(root, 'new') }, {}), { ...opts, claude: false, replace: true });
     const db = new sqlite.DatabaseSync(destDb);
     const n = (db.prepare('SELECT count(*) AS n FROM t').get() as { n: number }).n;
     db.close();

@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Import merges chats with what the computer already has, instead of replacing them. Chats here
+  are kept, the bundle's are added, and for the same chat the copy with the latest message wins.
+  Prompt history and Codex's session index are combined, and Codex's databases are merged row by
+  row (local chats used to disappear from the Codex app's list). `--replace`, or the
+  "Replace the chats on this computer" box in the app, gives the old behaviour.
+
+### Fixed
+- Undo puts a folder back file by file when it can't be swapped whole. On Windows, the ChatGPT app's
+  `codex-windows-sandbox-service` keeps files in ~/.codex open even with the app closed. That
+  service no longer counts as Codex running.
+- Import failed with EPERM on Windows when the new computer already had read-only files at the
+  same place (git object files in Codex's plugin cache). They are now replaced.
+- A file held for a moment by antivirus or an app that just closed (EBUSY) is retried for a few
+  seconds before the import or undo gives up.
+- Undo no longer fails on a file that wasn't there before the import and still isn't (e.g. a
+  PowerShell profile on a redirected network Documents folder).
+
 ## 0.2.2 (2026-12-09)
 
 ### Fixed

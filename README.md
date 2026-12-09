@@ -20,6 +20,13 @@ The easiest way is the app. Run this on both computers, starting with the old on
 npx github:cheshanj/agent-move
 ```
 
+> **Not on npm.** Plain `npx agent-move` runs an unrelated package that happens to have the same
+> name. Always use `npx github:cheshanj/agent-move` (add `#prod` for the released version).
+>
+> npm 12 refuses GitHub installs by default (`EALLOWGIT`). Then clone and run it instead:
+> `git clone -b prod https://github.com/cheshanj/agent-move.git`, then in that folder
+> `npm ci`, `npm run build` and `node dist/src/cli.js`.
+
 A window opens in your browser. Pick "Move from this computer" on the old one and
 "Move to this computer" on the new one, then follow the steps. The app runs only on
 your computer (`127.0.0.1`), needs no internet after it starts, and stops a minute
@@ -116,7 +123,7 @@ Use `--no-history` to leave out conversation history and keep only setup and mem
 Exporting again and again makes a full-size file each time. Snapshots keep everything an
 export takes (history, settings, developer setup and, unless `--no-logins`, your sign-ins)
 in one encrypted backup folder, and each snapshot after the first stores only what changed.
-In the app (`npx agent-move`), click **Backups**; the commands below do the same.
+In the app (`npx github:cheshanj/agent-move`), click **Backups**; the commands below do the same.
 
 ```sh
 agent-move repo init E:\agent-move-repo   # once; choose a password and write it down
@@ -158,6 +165,16 @@ folder names, `cwd` in each session). On import:
   the text of your messages is left as it was.
 
 The import preview lists every project and flags paths that don't exist on the new computer.
+
+### Importing onto a computer that already has chats
+
+Import merges chats instead of replacing them:
+- Chats that only exist on this computer are kept, and chats that only exist in the bundle are added.
+- When both have the same chat, the copy with the latest message wins.
+- Prompt history (`history.jsonl`) and Codex's session index get the lines from both, without duplicates.
+- Codex's databases (`state_*.sqlite`, `thread_history_*.sqlite`) are merged row by row. Rows only here are kept, rows only in the bundle are added, and for the same row the newer one (by its `updated_at`) wins. Merging needs Node.js 22.5 or later; on older versions, this computer's databases are kept.
+
+Settings files (`settings.json`, `config.toml`, `CLAUDE.md`, `AGENTS.md`, skills) are replaced by the bundle's copies, and the old ones go into the undo backup. Pass `--replace`, or tick "Replace the chats on this computer" in the app, to replace chats and history too.
 
 ## Safety
 
