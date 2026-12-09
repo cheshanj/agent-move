@@ -72,7 +72,7 @@ export interface ExportOptions {
 
 /** Receives the bundle's files in order, then the manifest. */
 export interface BundleSink {
-  add(rel: string, abs: string, size: number, mtime: Date, mode: number, signal?: AbortSignal, /** A copy made for this export (not the original file). */ staged?: boolean): Promise<{ sha256: string; error?: undefined } | { error: string; sha256?: undefined }>;
+  add(rel: string, abs: string, size: number, mtime: Date, mode: number, signal?: AbortSignal, /** A copy made for this export (not the original file). */ staged?: boolean, /** Bytes of this file read so far. */ onBytes?: (n: number) => void): Promise<{ sha256: string; error?: undefined } | { error: string; sha256?: undefined }>;
   finish(manifest: Manifest): Promise<void>;
   /** Called when the export fails or is cancelled after the first add. */
   abort(): Promise<void>;
@@ -384,7 +384,10 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       for (const [i, f] of list.entries()) {
         signal?.throwIfAborted();
         progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone, bytesTotal });
-        const r = await sink.add(f.rel, f.abs, f.size, f.mtime, f.mode, signal, isInside(f.abs, stage));
+        // Progress within a file too, so a multi-GB database doesn't look stuck.
+        const r = await sink.add(f.rel, f.abs, f.size, f.mtime, f.mode, signal, isInside(f.abs, stage), (k) =>
+          progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone: bytesDone + k, bytesTotal }),
+        );
         // A file the app deleted while the snapshot ran (caches, temp files) is simply gone, not an error.
         if (r.error === 'ENOENT') skipped.push(`${f.rel} (deleted while reading)`);
         else if (r.error) errors.push({ path: f.rel, message: r.error });
@@ -412,7 +415,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     for (const [i, f] of list.entries()) {
       signal?.throwIfAborted();
       progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone, bytesTotal });
-      const r = await addEntry(pack, f.rel, f.abs, f.size, f.mtime, f.mode, signal);
+      const r = await addEntry(pack, f.rel, f.abs, f.size, f.mtime, f.mode, signal, (k) =>
+        progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone: bytesDone + k, bytesTotal }),
+      );
       if (r.error) errors.push({ path: f.rel, message: r.error });
       else files.push({ path: f.rel, size: f.size, sha256: r.sha256! });
       bytesDone += f.size;
@@ -688,6 +693,7 @@ export async function addEntry(
   mtime: Date,
   mode: number,
   signal?: AbortSignal,
+  onBytes?: (n: number) => void,
 ): Promise<{ sha256: string; error?: undefined } | { error: string; sha256?: undefined }> {
   const { createHash } = await import('node:crypto');
   const entry = new tar.ReadEntry(new tar.Header({ path: name, mode: mode || 0o644, size, mtime, type: 'File' }));
@@ -707,6 +713,7 @@ export async function addEntry(
       const chunk = c as Buffer;
       hash.update(chunk);
       n += chunk.length;
+      onBytes?.(n);
       if (!entry.write(chunk)) {
         rs.pause();
         entry.once('drain', () => rs.resume());
@@ -720,6 +727,9 @@ export async function addEntry(
     rs.on('end', () => done());
     rs.on('error', done);
   });
+  // A cancel stops here: the archive is thrown away, and waiting to fill it would never end
+  // because nothing reads it any more.
+  signal?.throwIfAborted();
   if (n < size) {
     // Keep the archive valid: fill the rest of the entry.
     error ??= 'file shrank while reading';
@@ -727,7 +737,16 @@ export async function addEntry(
     const zero = Buffer.alloc(Math.min(left, 1 << 20));
     while (left > 0) {
       const c = zero.subarray(0, Math.min(left, zero.length));
-      if (!entry.write(c)) await new Promise((r) => entry.once('drain', r));
+      if (!entry.write(c)) {
+        await new Promise<void>((resolve, reject) => {
+          const onAbort = () => reject(signal!.reason);
+          signal?.addEventListener('abort', onAbort, { once: true });
+          entry.once('drain', () => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          });
+        });
+      }
       left -= c.length;
     }
   }

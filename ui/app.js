@@ -28,7 +28,13 @@ async function api(path, body) {
   } catch {
     /* empty */
   }
-  if (!res.ok) throw new Error(data.error || `Request failed (${res.status}).`);
+  if (!res.ok) {
+    const err = new Error(data.error || `Request failed (${res.status}).`);
+    err.busyJob = data.job;
+    // Something else is already running: show it, so it can be watched or cancelled.
+    if (res.status === 409 && data.job) setTimeout(() => attachJob(data.job), 0);
+    throw err;
+  }
   return data;
 }
 
@@ -84,6 +90,7 @@ const S = {
   undo: null,
   info: null,
   bk: { dir: '', password: '', password2: '', creating: false, snaps: null, packBytes: 0, busy: false, result: null, confirmRestore: null, running: null },
+  pick: null,
 };
 
 const FLOWS = {
@@ -92,7 +99,7 @@ const FLOWS = {
   import: ['Open the file', 'Check project folders', 'Finish'],
 };
 const SCREEN_STEP = {
-  home: [null, 0], exportPick: ['export', 0], exportRun: ['export', 1], exportDone: ['export', 2],
+  home: [null, 0], jobRun: [null, 0], exportPick: ['export', 0], exportRun: ['export', 1], exportDone: ['export', 2],
   backup: ['backup', 0], backupList: ['backup', 1], backupRun: ['backup', 1],
   importOpen: ['import', 0], importReview: ['import', 1], importRun: ['import', 1], importDone: ['import', 2],
 };
@@ -164,8 +171,19 @@ function runningNote(running, forImport) {
   }<ul class="left-out">${running.map((r) => `<li title="${esc(r.command)}">${esc(short(r.command))} (pid ${r.pid})</li>`).join('')}</ul></span></div>`;
 }
 
+const CANCEL_NOTES = {
+  export: 'Cancelling removes the half-written file. Nothing else is touched.',
+  import: 'Cancelling puts your current files back as they were.',
+  restore: 'Cancelling puts your current files back as they were.',
+  snapshot: 'Cancelling stops safely. Earlier snapshots are not touched.',
+  verify: 'Cancelling only stops the check.',
+  prune: 'Cancelling stops before anything is deleted, or after the step it is on.',
+};
 function cancelRow() {
-  if (S.run?.noCancel) return '';
+  if (S.run?.kind && S.screen === 'jobRun') {
+    return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
+    <span class="num">${esc(CANCEL_NOTES[S.run.kind] || 'Cancelling stops safely.')}</span></div>`;
+  }
   return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
     <span class="num">${S.screen === 'exportRun' ? 'Cancelling removes the half-written file. Nothing else is touched.' : S.screen === 'backupRun' ? S.run?.cancelNote || 'Cancelling stops safely. Nothing already saved is lost.' : 'Cancelling puts your current files back as they were.'}</span></div>`;
 }
@@ -244,7 +262,7 @@ const views = {
           ${e.secrets === 'vault' && e.logins ? '' : `<li>${ic('key')}Sign-ins</li>`}${e.secrets === 'leave' ? `<li>${ic('key')}API keys and tokens</li>` : ''}<li>${ic('cache')}Caches and logs</li><li>${ic('laptop')}Per-machine state</li></ul></div>
       </div>
       <div class="field stack"><label class="label" for="out">Save to</label>
-        <div class="path">${ic('folder')}<input id="out" value="${esc(tilde(e.out))}" spellcheck="false" autocomplete="off"></div>
+        <div class="pathrow"><div class="path">${ic('folder')}<input id="out" value="${esc(tilde(e.out))}" spellcheck="false" autocomplete="off"></div><button class="btn" type="button" data-choose="out">Choose folder…</button></div>
         <span class="num">An existing file is never replaced; a number is added to the name instead.${free != null ? ` ${mb(free)} free on this drive.` : ''}</span>
         ${lowSpace ? `<div class="note warn">${ic('alert')}<span><b>This drive may be too full.</b> The file needs up to ${mb(bytes)}. Pick another drive or untick chat history.</span></div>` : ''}
       </div>
@@ -285,7 +303,8 @@ const views = {
         ? 'Pick a folder on a local or USB drive. Everything in it is encrypted with the password you choose here.'
         : 'Snapshots of your Claude Code, Codex and developer setup, encrypted with your backup password. Each snapshot after the first stores only what changed.'}</p></header>
       <div class="field stack"><label class="label" for="bk-dir">Backup folder</label>
-        <div class="path">${ic('folder')}<input id="bk-dir" value="${esc(b.dir)}" spellcheck="false" autocomplete="off"></div></div>
+        <div class="pathrow"><div class="path">${ic('folder')}<input id="bk-dir" value="${esc(b.dir)}" spellcheck="false" autocomplete="off"></div><button class="btn" type="button" data-choose="bk">Choose folder…</button></div>
+        ${b.creating ? '<span class="num">Use a new or empty folder. Choosing a folder puts a new agent-move-repo folder inside it.</span>' : ''}</div>
       <div class="stack"><label class="label" for="bk-pw">Password</label>
         <div class="pwrow"><div class="path">${ic('key')}<input id="bk-pw" type="password" value="${esc(b.password)}" placeholder="Backup password" autocomplete="${b.creating ? 'new-password' : 'current-password'}"></div>
         ${b.creating ? `<div class="path">${ic('key')}<input id="bk-pw2" type="password" value="${esc(b.password2)}" placeholder="Type it again" autocomplete="new-password"></div>` : ''}</div>
@@ -326,6 +345,15 @@ const views = {
       ${runningNote(b.running, true)}
       <p class="muted" style="font-size:13px">Clean up keeps the newest snapshot of each of the last 7 days, 4 weeks and 6 months, and frees space on a later clean-up at least a day after.</p>
       <div class="actions"><button class="btn link" type="button" id="bk-lock">Close this folder</button><button class="btn link" type="button" data-go="home">Back</button></div>`;
+  },
+
+  jobRun() {
+    const r = S.run;
+    return `
+      <header><h2>${esc(r?.title || 'Working')}</h2><p>${r?.detail ? `Saving to <span class="mono">${esc(tilde(r.detail))}</span>. ` : ''}This was started earlier and is still running. It keeps going if you refresh or close this tab, until you cancel it or close agent-move.</p></header>
+      ${errorNote()}
+      ${progressBlock()}
+      ${cancelRow()}`;
   },
 
   backupRun() {
@@ -600,10 +628,33 @@ function progressBlock() {
   const e = S.run?.last;
   const frac = e ? (e.bytesTotal ? (e.bytesDone || 0) / e.bytesTotal : e.total ? e.done / e.total : 0) : 0;
   return `<div class="progress"><div class="bar"><i id="bar" style="width:${(frac * 100).toFixed(1)}%"></i></div>
-    <span class="num" id="prog">${esc(progressText(e))}</span><span class="num mono" id="prog-path">${esc(e?.path ?? '')}</span></div>`;
+    <span class="num" id="prog">${esc(progressText(e))}</span><span class="num mono" id="prog-path">${esc(e?.path ?? '')}</span>
+    <span class="num muted" id="prog-time" aria-live="off">${esc(runClock())}</span></div>`;
+}
+const dur = (ms) => {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 60 ? `${s} s` : s < 3600 ? `${Math.floor(s / 60)} min ${s % 60} s` : `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+};
+/** "Running for 3 min 12 s", and a plain word when nothing has changed for a while, so a long file doesn't look like a hang. */
+function runClock() {
+  const r = S.run;
+  if (!r?.startedAt) return '';
+  const now = Date.now();
+  const quiet = now - (r.lastAt || r.startedAt);
+  const base = `Running for ${dur(now - r.startedAt)}`;
+  return quiet > 20000 ? `${base}. Still working: no new progress for ${dur(quiet)}, which is normal on a very large file.` : `${base}.`;
+}
+setInterval(() => {
+  const el = $('#prog-time');
+  if (el) el.textContent = runClock();
+}, 1000);
+function newRun(job, extra = {}) {
+  const now = Date.now();
+  return { last: null, job, startedAt: now, lastAt: now, ...extra };
 }
 function onProgress(e) {
   S.run.last = e;
+  S.run.lastAt = Date.now();
   const bar = $('#bar');
   if (!bar) return;
   const frac = e.bytesTotal ? (e.bytesDone || 0) / e.bytesTotal : e.total ? e.done / e.total : 0;
@@ -619,6 +670,7 @@ async function loadState() {
     if (!S.exp.out) S.exp.out = S.state.defaultOut;
     if (!S.state.detect.claude.found) S.exp.claude = false;
     if (!S.state.detect.codex.found) S.exp.codex = false;
+    if (S.state.activeJob) setTimeout(() => attachJob(S.state.activeJob), 0);
   } catch (err) {
     S.error = err.message;
   }
@@ -634,7 +686,7 @@ async function doExport() {
       secrets: e.secrets, ...(e.secrets === 'vault' ? { password: e.password, logins: e.logins, secretFiles: e.secretFiles } : {}),
     });
     if (out) S.exp.out = out;
-    S.run = { last: null, job };
+    S.run = newRun(job);
     go('exportRun');
     S.expResult = await follow(job, onProgress);
     go('exportDone');
@@ -723,7 +775,7 @@ async function doImport(allowRunning = false) {
   try {
     const vaultPassword = S.imp.vaultPassword || undefined;
     const { job } = await api('/api/import', { file: S.imp.file, maps, allowRunning, installExtensions: !!S.imp.installExtensions, ...(vaultPassword ? { vaultPassword } : {}) });
-    S.run = { last: null, job };
+    S.run = newRun(job);
     go('importRun');
     S.impResult = await follow(job, onProgress);
     S.undo = null;
@@ -776,7 +828,7 @@ async function bkRefresh() {
 const BK_JOBS = {
   snapshot: { path: '/api/repo/snapshot', title: 'Taking a snapshot', sub: 'Only what changed since the last snapshot is stored. The first one reads everything and can take 10 minutes or more.', cancelNote: 'Cancelling stops safely. Earlier snapshots are not touched.', phaseNames: { collect: 'Reading', pack: 'Saving' } },
   verify: { path: '/api/repo/verify', title: 'Checking the backups', sub: 'Every piece of every snapshot is read, decrypted and checked.', cancelNote: 'Cancelling only stops the check.', phaseNames: { unpack: 'Checked' }, body: { full: true } },
-  prune: { path: '/api/repo/prune', title: 'Cleaning up', sub: 'Removing old snapshots and the space only they used. This can\'t be stopped part way, but it is quick.', noCancel: true },
+  prune: { path: '/api/repo/prune', title: 'Cleaning up', sub: 'Removing old snapshots and the space only they used.', cancelNote: CANCEL_NOTES.prune },
   restore: { path: '/api/repo/restore', title: 'Restoring the snapshot', sub: 'Backing up what is here now, then writing the files from the snapshot.', cancelNote: 'Cancelling puts your current files back as they were.', phaseNames: { unpack: 'Reading the snapshot' } },
 };
 
@@ -786,11 +838,12 @@ async function bkJob(kind, extra = {}) {
   S.bk.confirmRestore = null;
   try {
     const { job } = await api(j.path, bkBody({ ...(j.body || {}), ...extra }));
-    S.run = { last: null, job, title: j.title, sub: j.sub, cancelNote: j.cancelNote, phaseNames: j.phaseNames, noCancel: j.noCancel };
+    S.run = newRun(job, { title: j.title, sub: j.sub, cancelNote: j.cancelNote, phaseNames: j.phaseNames });
     go('backupRun');
     const data = await follow(job, onProgress);
     S.bk.result = { kind, data };
   } catch (err) {
+    if (err.busyJob) return; // the running job is shown instead
     if (err.name === 'AbortError') S.info = kind === 'restore' ? 'The restore was cancelled. Your files are as they were before.' : 'Stopped. Nothing already saved was changed.';
     else if (err.name === 'AgentsRunningError') {
       S.bk.running = err.running;
@@ -831,11 +884,114 @@ async function copy(text, btn) {
 }
 
 /* ---------- render + events ---------- */
+/* ---------- folder picker ---------- */
+function pickerView() {
+  const p = S.pick;
+  return `<div class="modal-back" id="pick-back"><div class="modal" role="dialog" aria-modal="true" aria-label="Choose a folder">
+    <h3>Choose a folder</h3>
+    <div class="places">${(p.places || []).map((x) => `<button class="btn small" type="button" data-pick="${esc(x.path)}">${esc(x.name)}</button>`).join('')}</div>
+    <div class="path">${ic('folder')}<input id="pick-path" value="${esc(p.path || '')}" spellcheck="false" autocomplete="off" aria-label="Folder path"></div>
+    <div class="dirlist" id="pick-list" tabindex="-1">
+      ${p.loading ? '<p class="muted">Loading…</p>' : ''}
+      ${p.parent ? `<button type="button" class="dir up" data-pick="${esc(p.parent)}">${ic('undo')}Up one level</button>` : ''}
+      ${(p.dirs || []).map((d) => `<button type="button" class="dir" data-pick="${esc(d.path)}">${ic('folder')}<span>${esc(d.name)}</span></button>`).join('')}
+      ${!p.loading && !(p.dirs || []).length ? '<p class="muted">No folders inside this one.</p>' : ''}
+    </div>
+    ${p.error ? `<div class="note bad" role="alert">${ic('alert')}<span>${esc(p.error)}</span></div>` : ''}
+    <div class="actions"><button class="btn primary" type="button" id="pick-use" ${p.path ? '' : 'disabled'}>${ic('check')}Use this folder</button><button class="btn link" type="button" id="pick-cancel">Cancel</button></div>
+  </div></div>`;
+}
+const dirOf = (p) => {
+  const d = (p || '').replace(/[\\/][^\\/]*$/, '');
+  return /^[A-Za-z]:$/.test(d) ? d + '\\' : d;
+};
+const baseOf = (p) => (p || '').split(/[\\/]/).pop();
+async function pickLoad(path) {
+  S.pick = { ...S.pick, loading: true, error: null };
+  render();
+  try {
+    const r = await api('/api/dirs', { path });
+    S.pick = { ...S.pick, ...r, loading: false };
+  } catch (err) {
+    S.pick = { ...S.pick, loading: false, error: err.message };
+  }
+  render();
+}
+function pickOpen(target) {
+  if (target === 'out') S.exp.out = $('#out')?.value.trim() || S.exp.out;
+  const start = target === 'out' ? dirOf(S.exp.out) : S.bk.dir && !S.bk.creating ? S.bk.dir : dirOf(S.bk.dir);
+  S.pick = { target, path: start, dirs: [], places: [] };
+  return pickLoad(start);
+}
+function pickUse() {
+  const p = S.pick;
+  const sep = p.sep || S.state?.sep || '/';
+  const dir = p.path.replace(/[\\/]+$/, '') || p.path;
+  const join = (a, b) => (a.endsWith(sep) ? a + b : a + sep + b);
+  if (p.target === 'out') S.exp.out = join(dir, baseOf(S.exp.out) || baseOf(S.state.defaultOut));
+  else S.bk.dir = S.bk.creating && baseOf(dir) !== 'agent-move-repo' ? join(dir, 'agent-move-repo') : dir;
+  S.pick = null;
+  render();
+}
+
+/* ---------- a job started earlier (another tab, or before a refresh) ---------- */
+async function attachJob(j) {
+  if (!j || (S.run?.job === j.id && S.run.following)) return;
+  S.pick = null;
+  S.run = { job: j.id, kind: j.kind, title: j.title, detail: j.detail, last: j.last, startedAt: j.startedAt, lastAt: j.lastAt || j.startedAt, following: true,
+    phaseNames: j.kind === 'verify' ? { unpack: 'Checked' } : j.kind === 'snapshot' ? { collect: 'Reading', pack: 'Saving' } : j.kind === 'restore' ? { unpack: 'Reading the snapshot' } : undefined };
+  go('jobRun');
+  let msg = null, failed = null, data = null;
+  try {
+    data = await follow(j.id, onProgress);
+  } catch (err) {
+    if (err.name === 'AbortError') msg = 'Cancelled. Nothing already saved was changed.';
+    else failed = err.message;
+  }
+  S.run = null;
+  try {
+    const st = await api('/api/state');
+    S.state = { ...S.state, ...st };
+  } catch {
+    /* keep the old state */
+  }
+  if (data && j.kind === 'export') {
+    S.expResult = data;
+    S.exp.out = data.out;
+    return go('exportDone');
+  }
+  if (data && j.kind === 'import') {
+    S.impResult = data;
+    S.undo = null;
+    return go('importDone');
+  }
+  if (data) {
+    S.bk.result = { kind: j.kind, data };
+    if (S.bk.password && S.bk.dir) {
+      try {
+        await bkRefresh();
+        S.screen = 'backupList';
+        return render();
+      } catch {
+        /* fall through */
+      }
+    }
+    msg = `${j.title} finished. Open the backup folder to see the result.`;
+  }
+  S.screen = ['snapshot', 'verify', 'prune', 'restore'].includes(j.kind) ? 'backup' : j.kind === 'export' ? 'exportPick' : j.kind === 'import' ? 'importOpen' : 'home';
+  if (j.kind === 'export' && msg) msg = 'Saving was cancelled. The half-written file was removed.';
+  if (S.screen === 'backup') S.bk.dir ||= S.state?.repo || '';
+  S.info = msg;
+  S.error = failed;
+  render();
+}
+
 function render() {
   rail();
   const v = views[S.screen] ?? views.home;
   const needsState = !['home', 'closed'].includes(S.screen) && !S.state;
-  $('#screen').innerHTML = needsState ? '<p class="loading">Looking at this computer…</p>' : v();
+  $('#screen').innerHTML = (needsState ? '<p class="loading">Looking at this computer…</p>' : v()) + (S.pick ? pickerView() : '');
+  if (S.pick) $('#pick-list')?.focus();
 }
 
 document.addEventListener('click', async (e) => {
@@ -859,6 +1015,13 @@ document.addEventListener('click', async (e) => {
       S.bk.creating = !S.state?.repo;
     }
     return go(t.dataset.go);
+  }
+  if (t.dataset.choose) return pickOpen(t.dataset.choose);
+  if (t.dataset.pick) return pickLoad(t.dataset.pick);
+  if (t.id === 'pick-use') return pickUse();
+  if (t.id === 'pick-cancel') {
+    S.pick = null;
+    return render();
   }
   if (t.dataset.copy !== undefined) return copy(t.dataset.copy, t);
   if (t.dataset.reveal) return api('/api/reveal', { path: t.dataset.reveal }).catch(() => {});
@@ -991,6 +1154,11 @@ document.addEventListener('input', (e) => {
   if (e.target.dataset.row !== undefined) onRowEdit(+e.target.dataset.row, e.target.value);
 });
 document.addEventListener('keydown', (e) => {
+  if (S.pick && e.key === 'Escape') {
+    S.pick = null;
+    return render();
+  }
+  if (S.pick && e.key === 'Enter' && e.target.id === 'pick-path') return pickLoad(e.target.value.trim());
   if (e.key === 'Enter' && e.target.id === 'bundle-path') $('#open-path')?.click();
   if (e.key === 'Enter' && ['bk-pw', 'bk-pw2'].includes(e.target.id) && !$('#bk-open')?.disabled) $('#bk-open').click();
 });

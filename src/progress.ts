@@ -21,7 +21,7 @@ export function throttle(fn: ProgressFn | undefined, everyMs = 50): ProgressFn {
   let last = 0;
   return (e) => {
     const now = Date.now();
-    if (e.done === 0 || e.done >= e.total || now - last >= everyMs) {
+    if ((e.done === 0 && !e.bytesDone) || e.done >= e.total || now - last >= everyMs) {
       last = now;
       fn(e);
     }

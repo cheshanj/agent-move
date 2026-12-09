@@ -222,3 +222,35 @@ test('long ids under identifier-like names are not treated as secrets', () => {
   const r = stripMcpSecretsToml(`[mcp_servers.canvas.env]\nCANVAS_ENVIRONMENT_ID = "${id}"\n`);
   assert.equal(r.stripped.length, 0);
 });
+
+test('cancelling an export in the middle of a large file stops at once and leaves no file', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-cancel-'));
+  try {
+    const home = path.join(root, 'home');
+    const big = path.join(home, '.claude', 'projects', 'p', 'big.jsonl');
+    await fs.mkdir(path.dirname(big), { recursive: true });
+    const { randomBytes } = await import('node:crypto');
+    await fs.writeFile(big, randomBytes(64 * 1024 * 1024));
+    const stop = new AbortController();
+    const seen: number[] = [];
+    const out = path.join(root, 'out', 'x.agentmove.tgz');
+    const started = Date.now();
+    await assert.rejects(
+      exportBundle(resolveLocations({ home }, {}), {
+        out, claude: true, codex: false, history: true, keepSecrets: false, signal: stop.signal,
+        onProgress: (e) => {
+          // Progress arrives inside the file, and a cancel there ends the export.
+          if (e.phase === 'pack' && e.path?.endsWith('big.jsonl') && (e.bytesDone ?? 0) > 0) {
+            seen.push(e.bytesDone!);
+            stop.abort();
+          }
+        },
+      }),
+    );
+    assert.ok(seen.length > 0, 'progress within the large file');
+    assert.ok(Date.now() - started < 20_000);
+    assert.deepEqual(await fs.readdir(path.join(root, 'out')).catch(() => []), []);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
