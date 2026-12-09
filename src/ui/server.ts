@@ -53,6 +53,10 @@ export interface UiServer {
 
 type Job = {
   id: string;
+  kind: string;
+  detail?: string;
+  startedAt: number;
+  lastAt: number;
   events: ProgressEvent[];
   result?: unknown;
   error?: string;
@@ -173,10 +177,21 @@ class HttpError extends Error {
   constructor(
     public status: number,
     message: string,
+    public extra?: Record<string, unknown>,
   ) {
     super(message);
   }
 }
+
+/** What the page shows for a job it did not start, e.g. after a refresh. */
+const JOB_LABELS: Record<string, string> = {
+  export: 'Saving the file',
+  import: 'Importing',
+  snapshot: 'Taking a snapshot',
+  verify: 'Checking the backups',
+  prune: 'Cleaning up old snapshots',
+  restore: 'Restoring a snapshot',
+};
 
 async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
@@ -229,15 +244,29 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
   const downloads = path.join(loc.home, 'Downloads');
   const defaultOutDir = fs.existsSync(downloads) ? downloads : loc.home;
 
-  function startJob(run: (onProgress: (e: ProgressEvent) => void, signal: AbortSignal) => Promise<unknown>): string {
-    if (busy) throw new HttpError(409, 'Another job (export, import, snapshot or check) is still running.');
+  /** The running job, as the page needs it to show it again. */
+  function jobInfo(job: Job) {
+    return { id: job.id, kind: job.kind, title: JOB_LABELS[job.kind] ?? 'Working', detail: job.detail, startedAt: job.startedAt, lastAt: job.lastAt, last: job.events[job.events.length - 1] ?? null };
+  }
+  function busyError(): HttpError {
+    const a = active && !active.finished ? active : undefined;
+    if (!a) return new HttpError(409, 'Another job is still running. Try again in a moment.');
+    return new HttpError(409, `Something is already running (${(JOB_LABELS[a.kind] ?? 'a job').toLowerCase()}). Wait for it to finish or cancel it first.`, { job: jobInfo(a) });
+  }
+  let active: Job | undefined;
+
+  function startJob(kind: string, run: (onProgress: (e: ProgressEvent) => void, signal: AbortSignal) => Promise<unknown>, detail?: string): string {
+    if (busy) throw busyError();
     busy = true;
-    const job: Job = { id: crypto.randomBytes(8).toString('hex'), events: [], finished: false, listeners: new Set(), abort: new AbortController() };
+    const now = Date.now();
+    const job: Job = { id: crypto.randomBytes(8).toString('hex'), kind, detail, startedAt: now, lastAt: now, events: [], finished: false, listeners: new Set(), abort: new AbortController() };
     jobs.set(job.id, job);
+    active = job;
     const send = (type: string, data: unknown) => {
       for (const l of job.listeners) l.write(`event: ${type}\ndata: ${JSON.stringify(data)}\n\n`);
     };
     job.promise = run((e) => {
+      job.lastAt = Date.now();
       job.events.push(e);
       if (job.events.length > 50) job.events.splice(0, job.events.length - 50);
       send('progress', e);
@@ -316,6 +345,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       bundles: await findBundles([downloads, process.cwd(), loc.home, path.join(loc.home, 'Desktop')]),
       backups: (await listBackups(loc)).slice(0, 5),
       running: await findRunningAgents(),
+      activeJob: active && !active.finished ? jobInfo(active) : null,
       repo: (await rememberedRepo(loc.home)) ?? null,
       repoSuggestion: process.platform === 'win32' && fs.existsSync('E:\\') ? 'E:\\agent-move-repo' : path.join(loc.home, 'agent-move-repo'),
     }),
@@ -344,7 +374,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const password = str(b.password, 'password');
       await openRepoOr400(dir, b);
       return {
-        job: startJob(async (onProgress, signal) => {
+        job: startJob('snapshot', async (onProgress, signal) => {
           const r = await takeSnapshot(dir, loc, { password, logins: bool(b.logins, true), dev: bool(b.dev, true), onProgress, signal, log });
           return { id: r.id, stats: r.stats, warnings: r.warnings };
         }),
@@ -354,13 +384,13 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const dir = repoDir(b);
       const password = str(b.password, 'password');
       await openRepoOr400(dir, b);
-      return { job: startJob((onProgress, signal) => verify(dir, { password, full: bool(b.full, true), onProgress, signal })) };
+      return { job: startJob('verify', (onProgress, signal) => verify(dir, { password, full: bool(b.full, true), onProgress, signal })) };
     },
     'POST /api/repo/prune': async (b) => {
       const dir = repoDir(b);
       const password = str(b.password, 'password');
       await openRepoOr400(dir, b);
-      return { job: startJob(async () => prune(dir, { password, log })) };
+      return { job: startJob('prune', async (_p, signal) => prune(dir, { password, log, signal })) };
     },
     'POST /api/repo/restore': async (b) => {
       const dir = repoDir(b);
@@ -368,7 +398,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const id = str(b.id, 'snapshot');
       await openRepoOr400(dir, b);
       return {
-        job: startJob(async (onProgress, signal) => {
+        job: startJob('restore', async (onProgress, signal) => {
           const r = await restoreSnapshot(dir, id, loc, {
             password, maps: [], dryRun: false, backup: true, claude: true, codex: true, dev: bool(b.dev, true),
             allowRunning: bool(b.allowRunning, false), onProgress, signal, log,
@@ -404,12 +434,12 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       }
       return {
         out,
-        job: startJob(async (onProgress, signal) => {
+        job: startJob('export', async (onProgress, signal) => {
           await fsp.mkdir(path.dirname(out), { recursive: true });
           const res = await exportBundle(loc, { out, claude, codex, history, keepSecrets, dev, ...(vault ? { vault } : {}), onProgress, signal, log });
           const st = await fsp.stat(res.out);
           return { out: res.out, bytes: st.size, manifest: res.manifest, skipped: res.skipped };
-        }),
+        }, out),
       };
     },
 
@@ -447,11 +477,50 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
         }
       }
       return {
-        job: startJob(async (onProgress, signal) => {
+        job: startJob('import', async (onProgress, signal) => {
           const res = await importBundle(file, loc, { maps, dryRun: false, backup: true, claude, codex, dev, installExtensions, allowRunning, onProgress, signal, log, ...(vaultPassword ? { vaultPassword } : {}) });
           return { backupDir: res.backupDir, backedUp: res.backedUp, filesWritten: res.filesWritten, plan: res.plan, file, warnings: res.warnings, fromVault: res.fromVault, extensionsInstalled: res.extensionsInstalled ?? [] };
         }),
       };
+    },
+
+    // Folder picker: the browser can't show a native folder dialog for a local path, so the page
+    // browses folders through this. Read-only, loopback and token-checked like the rest.
+    'POST /api/dirs': async (b) => {
+      const want = typeof b.path === 'string' && b.path.trim() ? path.resolve(expandHome(b.path.trim(), loc.home)) : loc.home;
+      // Start from the nearest folder that exists (e.g. a save path that isn't made yet).
+      let dir = want;
+      while (!(await fsp.stat(dir).then((st) => st.isDirectory(), () => false))) {
+        const up = path.dirname(dir);
+        if (up === dir) {
+          dir = loc.home;
+          break;
+        }
+        dir = up;
+      }
+      let names: fs.Dirent[];
+      try {
+        names = await fsp.readdir(dir, { withFileTypes: true });
+      } catch (e) {
+        throw new HttpError(400, `Can't open ${dir}: ${(e as NodeJS.ErrnoException).code ?? (e as Error).message}`);
+      }
+      const dirs = names
+        .filter((d) => (d.isDirectory() || d.isSymbolicLink()) && !d.name.startsWith('.') && !d.name.startsWith('$'))
+        .map((d) => d.name)
+        .sort((x, y) => x.localeCompare(y, undefined, { sensitivity: 'base', numeric: true }))
+        .slice(0, 2000)
+        .map((name) => ({ name, path: path.join(dir, name) }));
+      const roots =
+        process.platform === 'win32'
+          ? 'CDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((l) => `${l}:\\`).filter((r) => fs.existsSync(r))
+          : ['/'];
+      const places = [
+        { name: 'Home', path: loc.home },
+        ...['Desktop', 'Documents', 'Downloads'].map((n) => ({ name: n, path: path.join(loc.home, n) })).filter((p) => fs.existsSync(p.path)),
+        ...roots.map((r) => ({ name: r, path: r })),
+      ];
+      const parent = path.dirname(dir) === dir ? null : path.dirname(dir);
+      return { path: dir, parent, dirs, places, sep: path.sep };
     },
 
     'POST /api/exists': async (b) => {
@@ -464,7 +533,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     },
 
     'POST /api/undo': async (b) => {
-      if (busy) throw new HttpError(409, 'An export or import is still running. Wait for it to finish, or cancel it, then undo.');
+      if (busy) throw busyError();
       const dir = path.resolve(str(b.dir, 'backup'));
       const known = (await listBackups(loc)).some((e) => path.resolve(e.dir) === dir);
       if (!known) throw new HttpError(400, 'That backup is not in ~/.agent-move-backups.');
@@ -495,7 +564,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
 
     'POST /api/quit': async () => {
       // Quitting mid-import would leave a half-written profile; cancel first (which rolls back).
-      if (busy) throw new HttpError(409, 'An export or import is still running. Cancel it first, then quit.');
+      if (busy) throw busyError();
       setTimeout(() => void close(), 50);
       return { ok: true };
     },
@@ -623,7 +692,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       sendJson(res, 200, await handler(body));
     } catch (err) {
       const status = err instanceof HttpError ? err.status : 500;
-      sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+      sendJson(res, status, { error: err instanceof Error ? err.message : String(err), ...(err instanceof HttpError ? err.extra : {}) });
     }
   });
 
