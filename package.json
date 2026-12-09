@@ -1,6 +1,6 @@
 {
   "name": "agent-move",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "description": "Move your Claude Code and Codex setup (settings, memory, skills, history, sign-ins in a password-locked vault) to a new computer, and keep encrypted snapshots that store only what changed.",
   "license": "Apache-2.0",
   "type": "module",
