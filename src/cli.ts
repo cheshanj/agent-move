@@ -226,7 +226,7 @@ async function main(argv: string[]): Promise<number> {
         console.log(`  Secrets:     ${m.strippedSecrets.length} API key(s) or token(s) were left out. Re-enter them on the new computer:`);
         for (const p of m.strippedSecrets) console.log(`                 ${p}`);
       }
-      console.log('\nCopy this file to the new computer and run: npx agent-move import <file>');
+      console.log('\nCopy this file to the new computer and run: npx github:cheshanj/agent-move#prod import <file>');
       console.log(
         m.includesHistory
           ? 'It contains your chat history. Keep it private and delete it when done.'
@@ -314,7 +314,7 @@ async function main(argv: string[]): Promise<number> {
           signal: cancelOnCtrlC(),
         });
         console.log(`\nWrote ${res.out}: ${res.manifest.vault?.files.length ?? 0} file(s) with keys${res.manifest.vault?.logins ? ' and sign-ins' : ''}, locked with your password.`);
-        console.log('On the other computer run: npx agent-move vault import <file>');
+        console.log('On the other computer run: npx github:cheshanj/agent-move#prod vault import <file>');
         return 0;
       }
       if (sub === 'import') {

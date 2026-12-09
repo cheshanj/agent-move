@@ -292,7 +292,7 @@ const views = {
       <div class="note">${ic('shield')}<details><summary><b>Left out on purpose:</b> login tokens, caches and per-machine state (${plural(r.skipped.length, 'item')}).</summary>
         <ul class="left-out">${r.skipped.map((s) => `<li>${esc(tilde(s))}</li>`).join('')}</ul></details></div>
       <div class="actions"><button class="btn primary" type="button" data-reveal="${esc(r.out)}">${ic('open')}${revealLabel()}</button><button class="btn" type="button" data-copy="${esc(r.out)}">${ic('copy')}Copy file path</button></div>
-      <div class="stack"><span class="label">On the new computer, run</span>${cmdRow('npx agent-move')}<p class="muted" style="font-size:13px">and pick "Move to this computer". You can close this window now.</p></div>`;
+      <div class="stack"><span class="label">On the new computer, run</span>${cmdRow('npx github:cheshanj/agent-move#prod')}<p class="muted" style="font-size:13px">and pick "Move to this computer". You can close this window now.</p></div>`;
   },
 
   backup() {
@@ -474,7 +474,7 @@ const views = {
   },
 
   closed() {
-    return `<div class="closed"><h2>agent-move has stopped</h2><p class="muted">You can close this tab. To start again, run <span class="mono">npx agent-move</span> in a terminal.</p></div>`;
+    return `<div class="closed"><h2>agent-move has stopped</h2><p class="muted">You can close this tab. To start again, run <span class="mono">npx github:cheshanj/agent-move#prod</span> in a terminal.</p></div>`;
   },
 };
 
@@ -577,7 +577,7 @@ function vaultNote(v, where) {
   const what = `${plural(v.files.length, 'file')} with keys${v.logins ? ' and sign-ins' : ''}`;
   if (where === 'export')
     return `<div class="note ok">${ic('key')}<span><b>${what} locked in the vault.</b> You need the password on the new computer. Without it, everything else still imports and the keys stay blank.</span></div>`;
-  return `<div class="note warn">${ic('key')}<span><b>The vault was not unlocked.</b> ${what} stayed locked, so re-enter your keys and sign in. To add them later, run <span class="mono">npx agent-move vault import &lt;file&gt;</span>.</span></div>`;
+  return `<div class="note warn">${ic('key')}<span><b>The vault was not unlocked.</b> ${what} stayed locked, so re-enter your keys and sign in. To add them later, run <span class="mono">npx github:cheshanj/agent-move#prod vault import &lt;file&gt;</span>.</span></div>`;
 }
 
 function vaultUnlock(v) {
