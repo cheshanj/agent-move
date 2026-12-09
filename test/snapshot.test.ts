@@ -205,6 +205,11 @@ test('cleanup removes old snapshots in two phases and the rest still restores', 
     }
     const before = await dirSize(path.join(repoDir, 'packs'));
     const keep = { daily: 1, weekly: 0, monthly: 0 };
+    // A cancelled cleanup stops before deleting anything.
+    const stop = new AbortController();
+    stop.abort();
+    await assert.rejects(prune(repoDir, { password: PW, keep, graceMs: 0, signal: stop.signal }), { name: 'AbortError' });
+    assert.equal((await listSnapshots(await openRepo(repoDir, PW))).length, 3);
     const p1 = await prune(repoDir, { password: PW, keep, graceMs: 0 });
     assert.equal(p1.forgotten.length, 2);
     assert.equal(p1.packsDeleted, 0, 'phase one only marks');

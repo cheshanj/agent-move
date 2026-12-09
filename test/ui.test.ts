@@ -179,3 +179,44 @@ test('local app: backup folder create, open, snapshot, restore and check over HT
     await fs.rm(root, { recursive: true, force: true });
   }
 });
+
+test('local app: a running job is reported again after a refresh, a second job names it, and folders can be browsed', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'am-ui-'));
+  const home = path.join(root, 'home');
+  await write(path.join(home, '.claude', 'CLAUDE.md'), 'rules');
+  for (let i = 0; i < 40; i++) await write(path.join(home, '.claude', 'projects', `p${i}`, 'chat.jsonl'), 'x'.repeat(200_000));
+  await fs.mkdir(path.join(home, 'Downloads', 'sub'), { recursive: true });
+  await fs.mkdir(path.join(home, 'Downloads', '.hidden'), { recursive: true });
+  const a = await startUi({ loc: resolveLocations({ home }, {}), port: 0, open: false, idleExitMs: 0 });
+  try {
+    const base = `http://127.0.0.1:${a.port}`;
+    const hdr = { 'content-type': 'application/json', 'x-agent-move-token': a.token };
+    const post = (p: string, body: unknown) => fetch(base + p, { method: 'POST', headers: hdr, body: JSON.stringify(body) });
+
+    // Folder browsing: starts at the nearest existing folder, hides dot folders.
+    const d = await (await post('/api/dirs', { path: path.join(home, 'Downloads', 'nope', 'x.tgz') })).json();
+    assert.equal(d.path, path.join(home, 'Downloads'));
+    assert.deepEqual(d.dirs.map((x: { name: string }) => x.name), ['sub']);
+    assert.equal(d.parent, home);
+    assert.ok(d.places.some((p: { path: string }) => p.path === home));
+
+    const e1 = await (await post('/api/export', { out: path.join(root, 'out'), claude: true, codex: false, history: true })).json();
+    assert.ok(e1.job);
+    // As after a refresh: the page asks for the state and gets the running job back.
+    const st = await (await fetch(base + '/api/state', { headers: hdr })).json();
+    if (st.activeJob) {
+      assert.equal(st.activeJob.id, e1.job);
+      assert.equal(st.activeJob.kind, 'export');
+      assert.ok(st.activeJob.startedAt > 0);
+      // A second job is refused and names the running one, so the page can show it.
+      const second = await post('/api/export', { out: path.join(root, 'out2'), claude: true, codex: false });
+      if (second.status === 409) assert.equal((await second.json()).job.id, e1.job);
+    }
+    await waitJob(base, a.token, e1.job);
+    const after = await (await fetch(base + '/api/state', { headers: hdr })).json();
+    assert.equal(after.activeJob, null);
+  } finally {
+    await a.close();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});

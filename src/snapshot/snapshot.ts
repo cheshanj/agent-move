@@ -183,7 +183,7 @@ class SnapshotWriter implements BundleSink {
     return this.added.has(id) || this.index.pieces.has(id);
   }
 
-  async add(rel: string, abs: string, size: number, mtime: Date, mode: number, signal?: AbortSignal, staged = false) {
+  async add(rel: string, abs: string, size: number, mtime: Date, mode: number, signal?: AbortSignal, staged = false, onBytes?: (n: number) => void) {
     const p = this.prev.get(rel);
     if (p && p.src === abs && p.size === size && p.srcMtimeMs === mtime.getTime() && p.pieces.every((id) => this.has(id))) {
       this.entries.push({ ...p, mode });
@@ -218,6 +218,7 @@ class SnapshotWriter implements BundleSink {
           const chunk = c as Buffer;
           hash.update(chunk);
           n += chunk.length;
+          onBytes?.(n);
           for (const piece of chunker.push(chunk)) await take(piece);
         }
         const last = chunker.end();
@@ -643,6 +644,8 @@ export interface PruneOptions {
   repackBelow?: number;
   dryRun?: boolean;
   log?: (msg: string) => void;
+  /** Stops before anything is deleted; once deleting starts, cleanup finishes. */
+  signal?: AbortSignal;
 }
 
 export interface PruneResult {
@@ -674,10 +677,7 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
     // Check the index before removing anything, so a stop leaves the folder as it was.
     const index = await repo.loadIndex();
     if (index.unreadable.length) throw new Error(`${index.unreadable.length} index file(s) can't be read. Run "agent-move verify"; cleanup stops so nothing is deleted by mistake.`);
-    for (const id of forgotten) {
-      await fsp.rm(path.join(repo.dir, 'snapshots', `${id}.snap`), { force: true });
-      log(`Removed snapshot ${id}`);
-    }
+    opts.signal?.throwIfAborted();
     const used = new Set<string>();
     for (const d of docs) if (keep.has(d.id)) for (const e of d.entries) for (const id of e.pieces) used.add(id);
 
@@ -729,6 +729,8 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
     };
     const copied = new Set<string>();
     for (const [pack, pieces] of packPieces) {
+      // A stop here leaves only new packs no index lists yet; a later cleanup removes them.
+      opts.signal?.throwIfAborted();
       if (deleting.has(pack) || marks.packs[pack] || !onDisk.has(pack)) continue;
       const total = pieces.reduce((a, p) => a + p.at.length, 0);
       const needed = pieces.filter((p) => used.has(p.id) && !hasOtherCopy(p.id, pack) && !copied.has(p.id));
@@ -748,6 +750,11 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
       result.packsMarked++;
     }
     await flush();
+    // Past this point the cleanup is no longer stopped: old snapshots go, then the index catches up.
+    for (const id of forgotten) {
+      await fsp.rm(path.join(repo.dir, 'snapshots', `${id}.snap`), { force: true });
+      log(`Removed snapshot ${id}`);
+    }
     if (Object.keys(rewritten).length) await repo.writeIndex(rewritten);
 
     // Packs no index lists (from a snapshot that never finished) and leftover temporary files.

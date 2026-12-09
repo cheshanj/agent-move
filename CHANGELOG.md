@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.2 (2026-12-09)
+
+### Fixed
+- Cancelling a save could hang for ever when it was in the middle of a large file, leaving the
+  app stuck on "another job is still running". It now stops at once and removes the half-written file.
+- A job no longer disappears when the page is refreshed or opened in a second tab: the app shows
+  it again with its progress and a Cancel button. Starting a second job shows the running one.
+
+### Added
+- Progress moves within large files, and the progress screen shows how long the job has run and
+  says it is still working when a file takes a while.
+- "Choose folder…" buttons for Save to and the backup folder.
+- Cleaning up old snapshots can be cancelled (it stops before deleting anything).
+
 ## 0.2.1 (2026-12-07)
 
 ### Added
