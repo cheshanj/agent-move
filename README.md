@@ -22,6 +22,10 @@ npx github:cheshanj/agent-move
 
 > **Not on npm.** Plain `npx agent-move` runs an unrelated package that happens to have the same
 > name. Always use `npx github:cheshanj/agent-move` (add `#prod` for the released version).
+>
+> npm 12 refuses GitHub installs by default (`EALLOWGIT`). Then clone and run it instead:
+> `git clone -b prod https://github.com/cheshanj/agent-move.git`, then in that folder
+> `npm ci`, `npm run build` and `node dist/src/cli.js`.
 
 A window opens in your browser. Pick "Move from this computer" on the old one and
 "Move to this computer" on the new one, then follow the steps. The app runs only on
