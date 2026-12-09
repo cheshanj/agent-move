@@ -750,6 +750,7 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
       result.packsMarked++;
     }
     await flush();
+    opts.signal?.throwIfAborted();
     // Past this point the cleanup is no longer stopped: old snapshots go, then the index catches up.
     for (const id of forgotten) {
       await fsp.rm(path.join(repo.dir, 'snapshots', `${id}.snap`), { force: true });
