@@ -906,20 +906,30 @@ const dirOf = (p) => {
   return /^[A-Za-z]:$/.test(d) ? d + '\\' : d;
 };
 const baseOf = (p) => (p || '').split(/[\\/]/).pop();
+let pickGen = 0; // a newer request, or closing the picker, makes older answers stale
 async function pickLoad(path) {
+  if (!S.pick) return;
+  const gen = ++pickGen;
   S.pick = { ...S.pick, loading: true, error: null };
   render();
+  let next;
   try {
-    const r = await api('/api/dirs', { path });
-    S.pick = { ...S.pick, ...r, loading: false };
+    next = { ...(await api('/api/dirs', { path })), loading: false };
   } catch (err) {
-    S.pick = { ...S.pick, loading: false, error: err.message };
+    next = { loading: false, error: err.message };
   }
+  if (gen !== pickGen || !S.pick) return;
+  S.pick = { ...S.pick, ...next };
   render();
+}
+function pickClose() {
+  pickGen++;
+  S.pick = null;
 }
 function pickOpen(target) {
   if (target === 'out') S.exp.out = $('#out')?.value.trim() || S.exp.out;
   const start = target === 'out' ? dirOf(S.exp.out) : S.bk.dir && !S.bk.creating ? S.bk.dir : dirOf(S.bk.dir);
+  pickGen++;
   S.pick = { target, path: start, dirs: [], places: [] };
   return pickLoad(start);
 }
@@ -930,14 +940,14 @@ function pickUse() {
   const join = (a, b) => (a.endsWith(sep) ? a + b : a + sep + b);
   if (p.target === 'out') S.exp.out = join(dir, baseOf(S.exp.out) || baseOf(S.state.defaultOut));
   else S.bk.dir = S.bk.creating && baseOf(dir) !== 'agent-move-repo' ? join(dir, 'agent-move-repo') : dir;
-  S.pick = null;
+  pickClose();
   render();
 }
 
 /* ---------- a job started earlier (another tab, or before a refresh) ---------- */
 async function attachJob(j) {
   if (!j || (S.run?.job === j.id && S.run.following)) return;
-  S.pick = null;
+  pickClose();
   S.run = { job: j.id, kind: j.kind, title: j.title, detail: j.detail, last: j.last, startedAt: j.startedAt, lastAt: j.lastAt || j.startedAt, following: true,
     phaseNames: j.kind === 'verify' ? { unpack: 'Checked' } : j.kind === 'snapshot' ? { collect: 'Reading', pack: 'Saving' } : j.kind === 'restore' ? { unpack: 'Reading the snapshot' } : undefined };
   go('jobRun');
@@ -961,6 +971,8 @@ async function attachJob(j) {
     return go('exportDone');
   }
   if (data && j.kind === 'import') {
+    // This tab may not have opened the file: take its identity from the job, never from another bundle.
+    S.imp = { file: data.file, label: baseOf(data.file), isUpload: false, plan: data.plan, rows: [], busy: false, installExtensions: true };
     S.impResult = data;
     S.undo = null;
     return go('importDone');
@@ -1020,7 +1032,7 @@ document.addEventListener('click', async (e) => {
   if (t.dataset.pick) return pickLoad(t.dataset.pick);
   if (t.id === 'pick-use') return pickUse();
   if (t.id === 'pick-cancel') {
-    S.pick = null;
+    pickClose();
     return render();
   }
   if (t.dataset.copy !== undefined) return copy(t.dataset.copy, t);
@@ -1155,7 +1167,7 @@ document.addEventListener('input', (e) => {
 });
 document.addEventListener('keydown', (e) => {
   if (S.pick && e.key === 'Escape') {
-    S.pick = null;
+    pickClose();
     return render();
   }
   if (S.pick && e.key === 'Enter' && e.target.id === 'pick-path') return pickLoad(e.target.value.trim());

@@ -678,10 +678,6 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
     const index = await repo.loadIndex();
     if (index.unreadable.length) throw new Error(`${index.unreadable.length} index file(s) can't be read. Run "agent-move verify"; cleanup stops so nothing is deleted by mistake.`);
     opts.signal?.throwIfAborted();
-    for (const id of forgotten) {
-      await fsp.rm(path.join(repo.dir, 'snapshots', `${id}.snap`), { force: true });
-      log(`Removed snapshot ${id}`);
-    }
     const used = new Set<string>();
     for (const d of docs) if (keep.has(d.id)) for (const e of d.entries) for (const id of e.pieces) used.add(id);
 
@@ -754,6 +750,11 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
       result.packsMarked++;
     }
     await flush();
+    // Past this point the cleanup is no longer stopped: old snapshots go, then the index catches up.
+    for (const id of forgotten) {
+      await fsp.rm(path.join(repo.dir, 'snapshots', `${id}.snap`), { force: true });
+      log(`Removed snapshot ${id}`);
+    }
     if (Object.keys(rewritten).length) await repo.writeIndex(rewritten);
 
     // Packs no index lists (from a snapshot that never finished) and leftover temporary files.
