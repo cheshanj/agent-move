@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 (2026-12-09)
 
 ### Changed
 - Import merges chats with what the computer already has, instead of replacing them. Chats here
