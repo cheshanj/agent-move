@@ -835,6 +835,7 @@ function rowsFromPlan(plan) {
 }
 
 async function openBundle(file, label, isUpload) {
+  S.impResult = null; // Back must not show the last import's end screen, whose Delete would act on this source
   S.imp = { file, label, isUpload, plan: null, rows: [], busy: true, installExtensions: true };
   S.error = null;
   render();
@@ -965,6 +966,7 @@ async function bkReview(id) {
   render();
   try {
     const res = await api('/api/repo/plan', bkBody({ id }));
+    S.impResult = null; // Back must not show the last import's end screen, whose Delete would act on this source
     S.imp = { file: '', label: '', isUpload: false, snapshot: { id }, plan: res.plan, rows: rowsFromPlan(res.plan), freeBytes: res.freeBytes, running: res.running, busy: false, installExtensions: false };
     S.bk.opening = null;
     go('importReview');
