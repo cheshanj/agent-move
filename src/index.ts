@@ -21,7 +21,7 @@ export { PathRewriter, parseMapping, detectStyle, currentStyle, type Mapping, ty
 export type { Manifest, ClaudeProject } from './manifest.js';
 export { VERSION } from './version.js';
 export { detect, type Detection, type ToolSummary } from './detect.js';
-export { listBackups, restoreBackup, type BackupEntry, type RestoreResult, type RestoreOptions } from './restore.js';
+export { deleteBackup, listBackups, restoreBackup, type BackupEntry, type RestoreResult, type RestoreOptions } from './restore.js';
 export { BACKUP_INFO, type BackupInfo } from './import.js';
 export type { ProgressEvent, ProgressFn, ProgressPhase } from './progress.js';
 export { findRunningAgents, type RunningAgent } from './processes.js';
@@ -43,6 +43,8 @@ export {
   snapshotsToKeep,
   rememberRepo,
   rememberedRepo,
+  latestSnapshot,
+  snapshotFiles,
   DEFAULT_KEEP,
   type SnapshotSummary,
   type SnapshotStats,

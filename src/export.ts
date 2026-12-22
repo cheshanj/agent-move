@@ -7,7 +7,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import * as tar from 'tar';
-import { copyFile, exists, findCwdInJsonl, sha256File, sizeOf, walk, writeFile, type Entry } from './fsutil.js';
+import { copyFile, exists, findCwdInJsonl, mapLimit, sha256File, sizeOf, walk, writeFile, type Entry } from './fsutil.js';
 import { snapshotDb } from './sqlite.js';
 import { findRunningAgents } from './processes.js';
 import type { Locations } from './locations.js';
@@ -364,9 +364,12 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     const list: { rel: string; abs: string; size: number; mtime: Date; mode: number }[] = [];
     // The vault goes first, so a password can be checked without reading the whole bundle.
     const order = (a: string, b: string) => (a === VAULT_FILE ? -1 : b === VAULT_FILE ? 1 : a < b ? -1 : a > b ? 1 : 0);
-    for (const [rel, abs] of [...sources.entries()].sort(([a], [b]) => order(a, b))) {
+    const sorted = [...sources.entries()].sort(([a], [b]) => order(a, b));
+    const stats = await mapLimit(sorted, 32, ([, abs]) => fsp.stat(abs).catch((e: Error) => e));
+    for (const [i, [rel, abs]] of sorted.entries()) {
       try {
-        const st = await fsp.stat(abs);
+        const st = stats[i]!;
+        if (st instanceof Error) throw st;
         list.push({ rel, abs, size: st.size, mtime: st.mtime, mode: st.mode & 0o777 });
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
@@ -457,9 +460,12 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
   async function collect(tool: 'claude' | 'codex' | 'home', label: string, input: Entry[], destRoot: string, appRunning = false): Promise<Entry[]> {
     log(`Copying ${input.length} files from ${label}`);
     const sized: (Entry & { size: number })[] = [];
-    for (const f of input) {
+    const stats = await mapLimit(input, 32, (f) => fsp.stat(f.abs).catch((e: Error) => e));
+    for (const [i, f] of input.entries()) {
       try {
-        sized.push({ ...f, size: (await fsp.stat(f.abs)).size });
+        const st = stats[i]!;
+        if (st instanceof Error) throw st;
+        sized.push({ ...f, size: st.size });
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
         if (code === 'ENOENT') skipped.push(`${tool}: ${f.rel} (deleted while reading)`);

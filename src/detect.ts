@@ -1,6 +1,6 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { exists, walk } from './fsutil.js';
+import { exists, mapLimit, walk } from './fsutil.js';
 import type { Locations } from './locations.js';
 import {
   CLAUDE_EXCLUDE_TOP,
@@ -30,7 +30,10 @@ export interface Detection {
 
 /** Look at what is on this computer without copying or packing anything. */
 export async function detect(loc: Locations): Promise<Detection> {
-  const claude = await summarize(loc.claudeDir, CLAUDE_EXCLUDE_TOP, isClaudeHistoryFile, loc.claudeJson);
+  const [claude, codex] = await Promise.all([
+    summarize(loc.claudeDir, CLAUDE_EXCLUDE_TOP, isClaudeHistoryFile, loc.claudeJson),
+    summarize(loc.codexDir, CODEX_EXCLUDE_TOP, isCodexHistoryFile),
+  ]);
   try {
     claude.projectCount = (await fsp.readdir(path.join(loc.claudeDir, 'projects'), { withFileTypes: true })).filter((d) =>
       d.isDirectory(),
@@ -45,7 +48,6 @@ export async function detect(loc: Locations): Promise<Detection> {
     claude.totalBytes += (await fsp.stat(loc.claudeJson)).size;
   }
 
-  const codex = await summarize(loc.codexDir, CODEX_EXCLUDE_TOP, isCodexHistoryFile);
   try {
     codex.projectCount = codexProjectsFromToml(await fsp.readFile(path.join(loc.codexDir, 'config.toml'), 'utf8')).length;
   } catch {
@@ -71,14 +73,10 @@ async function summarize(
   };
   if (!s.found) return s;
   const { files } = await walk(dir, (rel, isDir) => shouldSkip(rel, excludeTop, isDir));
-  for (const f of files) {
-    if (skipAbs && path.resolve(f.abs) === path.resolve(skipAbs)) continue;
-    let size = 0;
-    try {
-      size = (await fsp.stat(f.abs)).size;
-    } catch {
-      continue;
-    }
+  const sizes = await mapLimit(files, 32, (f) => fsp.stat(f.abs).then((st) => st.size, () => null));
+  for (const [i, f] of files.entries()) {
+    const size = sizes[i]!;
+    if (size === null || (skipAbs && path.resolve(f.abs) === path.resolve(skipAbs))) continue;
     s.fileCount++;
     s.totalBytes += size;
     if (isHistory(f.rel)) {

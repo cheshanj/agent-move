@@ -27,6 +27,7 @@ import {
 import { Chunker } from '../src/snapshot/chunker.js';
 import { readSnapshot } from '../src/snapshot/snapshot.js';
 import { Repo } from '../src/snapshot/repo.js';
+import { mapLimit } from '../src/fsutil.js';
 
 const PW = 'correct horse battery staple';
 const SMALL = { chunker: { min: 1024, bits: 12, max: 16 * 1024 }, packSize: 64 * 1024, kdf: { N: 1 << 14, r: 8, p: 1 } };
@@ -441,4 +442,57 @@ test('a file deleted while a snapshot runs is left out without an error', async 
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test('a backup drive that fails while saving stops the snapshot, and nothing half-saved is left', async () => {
+  const root = await tmp();
+  const real = Repo.prototype.writePack;
+  try {
+    const home = await machine(root);
+    const repoDir = path.join(root, 'repo');
+    await initRepo(repoDir, PW, SMALL);
+    const loc = resolveLocations({ home }, {});
+    let n = 0;
+    Repo.prototype.writePack = async function (...a) {
+      if (++n === 2) throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      return real.apply(this, a);
+    };
+    // Not reported as a chat that couldn't be read: the whole snapshot fails.
+    await assert.rejects(takeSnapshot(repoDir, loc, { password: PW }), /no space left/);
+    assert.ok(n >= 2);
+    assert.deepEqual((await walkFiles(repoDir)).filter((f) => /\.(pack|snap|idx|lock|tmp)$/.test(f)), []);
+    Repo.prototype.writePack = real;
+    await takeSnapshot(repoDir, loc, { password: PW });
+    assert.equal((await verify(repoDir, { password: PW, full: true })).ok, true);
+  } finally {
+    Repo.prototype.writePack = real;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('mapLimit keeps order and the limit, and rejects only after running work has settled', async () => {
+  const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  let now = 0;
+  let most = 0;
+  const out = await mapLimit([5, 1, 3, 2, 4], 2, async (x) => {
+    most = Math.max(most, ++now);
+    await wait(x);
+    now--;
+    return x * 2;
+  });
+  assert.deepEqual(out, [10, 2, 6, 4, 8]);
+  assert.equal(most, 2);
+  let finished = 0;
+  let started = 0;
+  await assert.rejects(
+    mapLimit([0, 1, 2, 3, 4, 5], 2, async (x) => {
+      started++;
+      if (x === 0) throw new Error('stop');
+      await wait(20);
+      finished++;
+    }),
+    /stop/,
+  );
+  assert.equal(started, 2);
+  assert.equal(finished, 1);
 });

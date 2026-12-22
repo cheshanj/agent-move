@@ -21,11 +21,12 @@ import { VaultPasswordError, checkPassword, generatePassword } from '../vault.js
 import { findRunningAgents } from '../processes.js';
 import type { Locations } from '../locations.js';
 import type { ProgressEvent } from '../progress.js';
-import { listBackups, restoreBackup } from '../restore.js';
+import { deleteBackup, listBackups, restoreBackup } from '../restore.js';
+import { sizeOf } from '../fsutil.js';
 import type { Mapping } from '../rewrite.js';
 import { VERSION } from '../version.js';
 import { initRepo, openRepo, RepoBusyError, RepoPasswordError } from '../snapshot/repo.js';
-import { listSnapshots, prune, rememberedRepo, rememberRepo, restoreSnapshot, takeSnapshot, verify } from '../snapshot/snapshot.js';
+import { latestSnapshot, listSnapshots, prune, rememberedRepo, rememberRepo, restorePaths, restoreSnapshot, snapshotFiles, takeSnapshot, verify } from '../snapshot/snapshot.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Static files live in <package>/ui; this file compiles to <package>/dist/src/ui/server.js. */
@@ -119,6 +120,16 @@ async function sizeOfPacks(dir: string): Promise<number> {
   return total;
 }
 
+/** The remembered backup folder's newest snapshot; a drive that doesn't answer counts as not connected. */
+async function repoStatus(dir: string | undefined) {
+  if (!dir) return null;
+  let timer: NodeJS.Timeout | undefined;
+  const late = new Promise<null>((r) => (timer = setTimeout(() => r(null), 2000)));
+  const s = await Promise.race([latestSnapshot(dir), late]);
+  clearTimeout(timer);
+  return { dir, connected: !!s, count: s?.count ?? 0, lastAt: s?.lastAt ?? null };
+}
+
 async function findBundles(dirs: string[]): Promise<{ path: string; size: number; mtime: string }[]> {
   const out: { path: string; size: number; mtime: string }[] = [];
   for (const dir of new Set(dirs)) {
@@ -191,6 +202,7 @@ const JOB_LABELS: Record<string, string> = {
   verify: 'Checking the backups',
   prune: 'Cleaning up old snapshots',
   restore: 'Restoring a snapshot',
+  files: 'Copying files out of a snapshot',
 };
 
 async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -326,29 +338,44 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
   }
 
   const api: Record<string, (body: Record<string, unknown>) => Promise<unknown>> = {
-    'GET /api/state': async () => ({
-      version: VERSION,
-      platform: process.platform,
-      sep: path.sep,
-      home: loc.home,
-      locations: loc,
-      detect: await detect(loc),
-      devSetup: (await findDevSetup(loc.home)).map((d) => ({
-        id: d.id,
-        label: DEV_LABELS[d.id],
-        files: d.files.filter((f) => !f.vaultOnly).length,
-        keys: d.files.filter((f) => f.vaultOnly).length,
-        extensions: d.extensions?.length ?? 0,
-      })),
-      defaultOut: await uniquePath(path.join(defaultOutDir, defaultBundleName())),
-      freeBytes: await freeBytes(defaultOutDir),
-      bundles: await findBundles([downloads, process.cwd(), loc.home, path.join(loc.home, 'Desktop')]),
-      backups: (await listBackups(loc)).slice(0, 5),
-      running: await findRunningAgents(),
-      activeJob: active && !active.finished ? jobInfo(active) : null,
-      repo: (await rememberedRepo(loc.home)) ?? null,
-      repoSuggestion: process.platform === 'win32' && fs.existsSync('E:\\') ? 'E:\\agent-move-repo' : path.join(loc.home, 'agent-move-repo'),
-    }),
+    'GET /api/state': async () => {
+      // Side by side: on Windows the process list alone can take a second or more.
+      const repo = await rememberedRepo(loc.home);
+      const [detected, devSetup, defaultOut, free, bundles, backups, running, lastSnapshot] = await Promise.all([
+        detect(loc),
+        findDevSetup(loc.home),
+        uniquePath(path.join(defaultOutDir, defaultBundleName())),
+        freeBytes(defaultOutDir),
+        findBundles([downloads, process.cwd(), loc.home, path.join(loc.home, 'Desktop')]),
+        listBackups(loc),
+        findRunningAgents(),
+        repoStatus(repo),
+      ]);
+      return {
+        version: VERSION,
+        platform: process.platform,
+        sep: path.sep,
+        home: loc.home,
+        locations: loc,
+        detect: detected,
+        devSetup: devSetup.map((d) => ({
+          id: d.id,
+          label: DEV_LABELS[d.id],
+          files: d.files.filter((f) => !f.vaultOnly).length,
+          keys: d.files.filter((f) => f.vaultOnly).length,
+          extensions: d.extensions?.length ?? 0,
+        })),
+        defaultOut,
+        freeBytes: free,
+        bundles,
+        backups: backups.slice(0, 5),
+        running,
+        activeJob: active && !active.finished ? jobInfo(active) : null,
+        repo: repo ?? null,
+        lastSnapshot,
+        repoSuggestion: process.platform === 'win32' && fs.existsSync('E:\\') ? 'E:\\agent-move-repo' : path.join(loc.home, 'agent-move-repo'),
+      };
+    },
 
     // ---- Snapshots (backup folder) ----
     'POST /api/repo/init': async (b) => {
@@ -392,15 +419,54 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       await openRepoOr400(dir, b);
       return { job: startJob('prune', async (_p, signal) => prune(dir, { password, log, signal })) };
     },
-    'POST /api/repo/restore': async (b) => {
+    /** Where a snapshot's projects would go on this computer. Writes nothing. */
+    'POST /api/repo/plan': async (b) => {
       const dir = repoDir(b);
       const password = str(b.password, 'password');
       const id = str(b.id, 'snapshot');
       await openRepoOr400(dir, b);
+      const r = await restoreSnapshot(dir, id, loc, { password, maps: parseMaps(b.maps), dryRun: true, backup: true, claude: true, codex: true });
+      const [free, running] = await Promise.all([freeBytes(loc.home), findRunningAgents()]);
+      return { snapshot: r.snapshot, plan: r.plan, freeBytes: free, running };
+    },
+    /** The files in a snapshot, for picking a few to copy out. */
+    'POST /api/repo/files': async (b) => snapshotFiles(await openRepoOr400(repoDir(b), b), str(b.id, 'snapshot')),
+    /** Copy some files of a snapshot into a new folder. Nothing in use is touched. */
+    'POST /api/repo/restore-files': async (b) => {
+      const dir = repoDir(b);
+      const password = str(b.password, 'password');
+      const id = str(b.id, 'snapshot');
+      const paths = Array.isArray(b.paths) ? b.paths.filter((p): p is string => typeof p === 'string' && !!p.trim()) : [];
+      if (!paths.length) throw new HttpError(400, 'Pick at least one file or folder.');
+      const parent = path.resolve(expandHome(str(b.to, 'folder'), loc.home));
+      await openRepoOr400(dir, b);
+      const to = await uniquePath(path.join(parent, `agent-move-restored-${id.slice(0, 8)}`));
+      return {
+        to,
+        job: startJob('files', async (onProgress, signal) => {
+          await fsp.mkdir(parent, { recursive: true });
+          await fsp.mkdir(to); // new, so a copy that stops half-way can be removed whole
+          try {
+            const r = await restorePaths(dir, id, paths, to, { password, onProgress, signal });
+            return { to, count: r.written.length };
+          } catch (e) {
+            await fsp.rm(to, { recursive: true, force: true }).catch(() => {});
+            throw e;
+          }
+        }, to),
+      };
+    },
+    'POST /api/repo/restore': async (b) => {
+      const dir = repoDir(b);
+      const password = str(b.password, 'password');
+      const id = str(b.id, 'snapshot');
+      const maps = parseMaps(b.maps);
+      await openRepoOr400(dir, b);
       return {
         job: startJob('restore', async (onProgress, signal) => {
           const r = await restoreSnapshot(dir, id, loc, {
-            password, maps: [], dryRun: false, backup: true, claude: true, codex: true, dev: bool(b.dev, true),
+            password, maps, dryRun: false, backup: true, claude: true, codex: true, dev: bool(b.dev, true),
+            replace: bool(b.replace, false), installExtensions: bool(b.installExtensions, false),
             allowRunning: bool(b.allowRunning, false), onProgress, signal, log,
           });
           return { snapshot: r.snapshot, backupDir: r.backupDir, backedUp: r.backedUp, filesWritten: r.filesWritten, warnings: r.warnings, fromVault: r.fromVault };
@@ -531,6 +597,27 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       } catch {
         return { path: p, exists: false };
       }
+    },
+
+    /** Every copy made before an import or restore, with the space it takes. */
+    'GET /api/backups': async () => {
+      const out = [];
+      for (const b of await listBackups(loc)) out.push({ ...b, bytes: await sizeOf(b.dir) });
+      return { backups: out };
+    },
+    'POST /api/backups/delete': async (b) => {
+      if (busy) throw busyError();
+      const dir = path.resolve(str(b.dir, 'backup'));
+      busy = true;
+      try {
+        await deleteBackup(loc, dir);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      } finally {
+        busy = false;
+        armIdle();
+      }
+      return { deleted: dir };
     },
 
     'POST /api/undo': async (b) => {

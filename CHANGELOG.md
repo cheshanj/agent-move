@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- App: **Get files** on a snapshot. Browse or search it, pick files or folders, and copy them into
+  a new folder without touching the ones in use.
+- App: **Restore** now shows the same check as an import first: where each project lives on this
+  computer (editable), merge or replace chats, and the space needed. Before, a restore from the app
+  could not change project folders.
+- App: the copies made before each import or restore are listed with their size, and can be deleted.
+- App: the start screen shows when the last snapshot was taken, or that the backup drive isn't connected.
+- App: the browser's Back button moves between screens, the tab title shows a job's progress,
+  password boxes have a Show button, and keyboard focus stays put when a screen updates.
+- The backup step of an import or restore shows its progress and can be cancelled part-way.
+
+### Changed
+- Snapshots, full checks and restores use several processor cores. On a 488 MB test folder with 4
+  cores: first snapshot 13.1 s to 6.7 s, full check 5.4 s to 2.7 s, restore 13.9 s to 10.0 s.
+- Copies are instant on drives that support cloning (APFS, Btrfs, ReFS).
+
+### Fixed
+- When the backup drive failed or filled up during a snapshot, the error was first recorded against
+  whichever file was being read. The snapshot now stops with the real reason.
+- App: undoing an import from the start screen took one click; it now asks first.
+- App: "Login tokens never leave this computer" was shown even when a vault carried them.
+
 ## 0.3.0 (2026-12-09)
 
 ### Changed

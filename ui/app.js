@@ -59,7 +59,7 @@ function follow(jobId, onProgress) {
 
 /* ---------- formatting ---------- */
 const OS = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' };
-const mb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e6 ? `${(b / 1e6).toFixed(1)} MB` : `${Math.max(0.1, b / 1e6).toFixed(1)} MB`);
+const mb = (b) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : b >= 1e5 ? `${(b / 1e6).toFixed(1)} MB` : `${b > 0 ? Math.max(1, Math.round(b / 1e3)) : 0} kB`);
 const n = (x) => Number(x || 0).toLocaleString();
 const plural = (k, one, many = one + 's') => `${n(k)} ${k === 1 ? one : many}`;
 function tilde(p, home = S.state?.home) {
@@ -77,6 +77,15 @@ const when = (iso) => {
   }
 };
 
+/** "just now", "3 hours ago", "5 days ago". */
+const ago = (iso) => {
+  const min = Math.max(0, (Date.now() - Date.parse(iso)) / 60000);
+  if (min < 2) return 'just now';
+  if (min < 60) return `${Math.floor(min)} minutes ago`;
+  if (min < 48 * 60) return `${plural(Math.floor(min / 60), 'hour')} ago`;
+  return `${plural(Math.floor(min / 1440), 'day')} ago`;
+};
+
 /* ---------- state ---------- */
 const S = {
   screen: 'home',
@@ -89,7 +98,10 @@ const S = {
   impResult: null,
   undo: null,
   info: null,
-  bk: { dir: '', password: '', password2: '', creating: false, snaps: null, packBytes: 0, busy: false, result: null, confirmRestore: null, running: null },
+  bk: { dir: '', password: '', password2: '', creating: false, snaps: null, packBytes: 0, busy: false, opening: null, result: null, running: null },
+  files: null,
+  copies: null,
+  show: {},
   pick: null,
 };
 
@@ -100,11 +112,19 @@ const FLOWS = {
 };
 const SCREEN_STEP = {
   home: [null, 0], jobRun: [null, 0], exportPick: ['export', 0], exportRun: ['export', 1], exportDone: ['export', 2],
-  backup: ['backup', 0], backupList: ['backup', 1], backupRun: ['backup', 1],
+  backup: ['backup', 0], backupList: ['backup', 1], backupRun: ['backup', 1], backupFiles: ['backup', 1],
   importOpen: ['import', 0], importReview: ['import', 1], importRun: ['import', 1], importDone: ['import', 2],
 };
 
+/** Screens that come and go on their own: the browser's Back button never returns to them. */
+const PASSING = ['jobRun', 'exportRun', 'importRun', 'backupRun', 'closed'];
+const jobShowing = () => PASSING.includes(S.screen);
+/** Whether a screen still has what it shows, when Back or Forward asks for it. */
+const canShow = (screen) =>
+  ({ exportDone: !!S.expResult, importReview: !!S.imp.plan, importDone: !!S.impResult, backupList: !!S.bk.snaps, backupFiles: !!S.files })[screen] ?? (!!views[screen] && !PASSING.includes(screen));
+
 function go(screen) {
+  if (!PASSING.includes(screen) && history.state?.screen !== screen) history.pushState({ screen }, '');
   S.screen = screen;
   S.error = null;
   S.info = null;
@@ -137,7 +157,7 @@ function themeSwitch() {
 
 /* ---------- pieces ---------- */
 function rail() {
-  const [flow, step] = SCREEN_STEP[S.screen] ?? [null, 0];
+  const [flow, step] = (S.screen === 'importReview' && S.imp.snapshot ? SCREEN_STEP.backupList : SCREEN_STEP[S.screen]) ?? [null, 0];
   const items = flow ? FLOWS[flow] : ['Pick a direction'];
   $('#steps').innerHTML = items
     .map((t, i) => `<li class="${!flow ? 'now' : i < step ? 'done' : i === step ? 'now' : ''}">${esc(t)}</li>`)
@@ -178,14 +198,30 @@ const CANCEL_NOTES = {
   snapshot: 'Cancelling stops safely. Earlier snapshots are not touched.',
   verify: 'Cancelling only stops the check.',
   prune: 'Cancelling stops before anything is deleted, or after the step it is on.',
+  files: 'Cancelling removes the files copied so far. Nothing else is touched.',
 };
 function cancelRow() {
   if (S.run?.kind && S.screen === 'jobRun') {
-    return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
+    return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling || !S.run?.job ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
     <span class="num">${esc(CANCEL_NOTES[S.run.kind] || 'Cancelling stops safely.')}</span></div>`;
   }
-  return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
+  return `<div class="actions"><button class="btn" type="button" id="cancel-job" ${S.run?.cancelling || !S.run?.job ? 'disabled' : ''}>${S.run?.cancelling ? 'Cancelling…' : 'Cancel'}</button>
     <span class="num">${S.screen === 'exportRun' ? 'Cancelling removes the half-written file. Nothing else is touched.' : S.screen === 'backupRun' ? S.run?.cancelNote || 'Cancelling stops safely. Nothing already saved is lost.' : 'Cancelling puts your current files back as they were.'}</span></div>`;
+}
+
+/** A password box with a Show button. */
+function pwBox(id, value, placeholder, autocomplete) {
+  return `<div class="path">${ic('key')}<input id="${id}" type="${S.show[id] ? 'text' : 'password'}" value="${esc(value)}" placeholder="${esc(placeholder)}" aria-label="${esc(placeholder)}" autocomplete="${autocomplete}" spellcheck="false" autocapitalize="off"><button class="btn small" type="button" data-show="${id}" aria-pressed="${!!S.show[id]}">${S.show[id] ? 'Hide' : 'Show'}</button></div>`;
+}
+
+/** The Backups card on the start screen: when the last snapshot was taken, without needing the password. */
+function lastSnapshotPill() {
+  const l = S.state?.lastSnapshot;
+  if (!l) return '';
+  if (!l.connected) return `<span class="pill off">${ic('folder')}Backup folder not connected: ${esc(tilde(l.dir))}</span>`;
+  if (!l.lastAt) return `<span class="pill warn">${ic('alert')}No snapshots yet</span>`;
+  const old = Date.now() - Date.parse(l.lastAt) > 7 * 86400000;
+  return `<span class="pill ${old ? 'warn' : 'ok'}" title="${esc(when(l.lastAt))}">${ic(old ? 'alert' : 'check')}Last snapshot ${esc(ago(l.lastAt))} · ${plural(l.count, 'snapshot')}</span>`;
 }
 
 function cmdRow(text, extra = '') {
@@ -208,7 +244,7 @@ const views = {
         <button class="choice" type="button" data-go="exportPick"><span class="ico">${ic('export', 'lg')}</span><span class="k">On your old computer</span><strong>Move from this computer</strong><span class="muted">Pack your settings, memory, skills and chat history into one file.</span></button>
         <button class="choice" type="button" data-go="importOpen"><span class="ico">${ic('import', 'lg')}</span><span class="k">On your new computer</span><strong>Move to this computer</strong><span class="muted">Open that file here and put everything in the right place.</span></button>
       </div>
-      <button class="choice wide" type="button" data-go="backup"><span class="ico">${ic('shield', 'lg')}</span><span class="k">Any time</span><strong>Backups</strong><span class="muted">Encrypted snapshots that store only what changed. Restore one here, or set up a new computer from them.</span></button>
+      <button class="choice wide" type="button" data-go="backup"><span class="ico">${ic('shield', 'lg')}</span><span class="k">Any time</span><strong>Backups</strong><span class="muted">Encrypted snapshots that store only what changed. Restore everything or just a few files, or set up a new computer from them.</span>${lastSnapshotPill()}</button>
       ${flowDiagram(null)}
       <div class="stack">
         <span class="label">Found on this computer</span>
@@ -218,7 +254,7 @@ const views = {
         </div>
       </div>
       ${runningNote(S.state?.running, false)}
-      ${S.state?.backups?.length ? `<p class="muted" style="font-size:13px">${ic('undo')} You imported here before. <button class="btn link small" type="button" data-go="undoPick">Undo an import</button></p>` : ''}
+      ${S.state?.backups?.length ? `<p class="muted" style="font-size:13px">${ic('undo')} You imported or restored here before. <button class="btn link small" type="button" data-go="undoPick">Undo it, or free up the space its copy takes</button></p>` : ''}
       ${errorNote()}`;
   },
 
@@ -306,8 +342,8 @@ const views = {
         <div class="pathrow"><div class="path">${ic('folder')}<input id="bk-dir" value="${esc(b.dir)}" spellcheck="false" autocomplete="off"></div><button class="btn" type="button" data-choose="bk">Choose folder…</button></div>
         ${b.creating ? '<span class="num">Use a new or empty folder. Choosing a folder puts a new agent-move-repo folder inside it.</span>' : ''}</div>
       <div class="stack"><label class="label" for="bk-pw">Password</label>
-        <div class="pwrow"><div class="path">${ic('key')}<input id="bk-pw" type="password" value="${esc(b.password)}" placeholder="Backup password" autocomplete="${b.creating ? 'new-password' : 'current-password'}"></div>
-        ${b.creating ? `<div class="path">${ic('key')}<input id="bk-pw2" type="password" value="${esc(b.password2)}" placeholder="Type it again" autocomplete="new-password"></div>` : ''}</div>
+        <div class="pwrow">${pwBox('bk-pw', b.password, 'Backup password', b.creating ? 'new-password' : 'current-password')}
+        ${b.creating ? `${pwBox('bk-pw2', b.password2, 'Type it again', 'new-password')}` : ''}</div>
         ${b.creating ? `<span class="num">At least ${MIN_PW} characters. Save it in your password manager now: if it is lost, nobody can open these backups.</span>` : ''}</div>
       ${errorNote()}
       <div class="actions">
@@ -323,9 +359,9 @@ const views = {
     const r = b.result;
     const latest = snaps[0];
     const row = (x) => {
-      const confirm = b.confirmRestore === x.id;
-      return `<tr><td>${esc(when(x.createdAt))}</td><td>${esc(x.host)}</td><td class="num">${plural(x.stats.files, 'file')} · ${mb(x.stats.bytes)}</td><td class="num">+${mb(x.stats.newBytes)}</td>
-        <td><button class="btn small ${confirm ? 'primary' : ''}" type="button" data-restore="${esc(x.id)}">${ic('undo')}${confirm ? 'Click again to restore' : 'Restore'}</button></td></tr>`;
+      const busy = b.opening ? 'disabled' : '';
+      return `<tr><td>${esc(when(x.createdAt))}<br><span class="muted">${esc(ago(x.createdAt))}</span></td><td>${esc(x.host)}</td><td class="num">${plural(x.stats.files, 'file')} · ${mb(x.stats.bytes)}</td><td class="num">+${mb(x.stats.newBytes)}</td>
+        <td><span class="rowbtns"><button class="btn small" type="button" data-restore="${esc(x.id)}" ${busy}>${ic('undo')}${b.opening === `restore ${x.id}` ? 'Opening…' : 'Restore'}</button><button class="btn small" type="button" data-files="${esc(x.id)}" ${busy}>${ic('folder')}${b.opening === `files ${x.id}` ? 'Opening…' : 'Get files'}</button></span></td></tr>`;
     };
     return `
       <header><h2>Snapshots</h2><p>${snaps.length ? `${plural(snaps.length, 'snapshot')}, latest ${esc(when(latest.createdAt))}. The folder uses ${mb(b.packBytes)} in all.` : 'No snapshots yet. Take the first one now: it reads everything once, so it can take 10 minutes or more.'}</p></header>
@@ -341,10 +377,39 @@ const views = {
       <div class="tablewrap"><table>
         <thead><tr><th>Taken</th><th>Computer</th><th>Contents</th><th>Added</th><th></th></tr></thead>
         <tbody>${snaps.map(row).join('')}</tbody></table></div>
-      <div class="note">${ic('shield')}<span><b>Restore</b> puts that snapshot's files on this computer, with project paths rewritten for it. What is here now is backed up first, so you can undo it from the start screen. Close Claude Code and Codex first. On a new computer, this is how you move everything over.</span></div>` : ''}
-      ${runningNote(b.running, true)}
+      <div class="note">${ic('shield')}<span><b>Restore</b> brings the whole snapshot back, or moves everything to a new computer. You check the project folders before anything is written. <b>Get files</b> copies only the files you pick into a new folder and leaves everything else alone.</span></div>` : ''}
       <p class="muted" style="font-size:13px">Clean up keeps the newest snapshot of each of the last 7 days, 4 weeks and 6 months, and frees space on a later clean-up at least a day after.</p>
       <div class="actions"><button class="btn link" type="button" id="bk-lock">Close this folder</button><button class="btn link" type="button" data-go="home">Back</button></div>`;
+  },
+
+  backupFiles() {
+    const f = S.files;
+    const items = f.q ? searchFiles(f) : listFolder(f);
+    const crumbs = f.cwd ? f.cwd.split('/') : [];
+    const covered = (p) => [...f.sel].some((x) => p !== x && p.startsWith(x + '/'));
+    const picked = selectedFiles(f);
+    const shown = items.slice(0, 500);
+    return `
+      <header><h2>Get files from a snapshot</h2><p>From ${esc(when(f.createdAt))} on ${esc(f.host)}. Tick files or folders to copy them into a new folder. Nothing you use now is changed.</p></header>
+      <div class="path">${ic('folder')}<input id="files-q" type="search" value="${esc(f.q)}" placeholder="Search all ${n(f.all.length)} files by name" aria-label="Search files by name" spellcheck="false" autocomplete="off"></div>
+      <div class="stack">
+        ${f.q ? `<span class="num">${plural(items.length, 'match', 'matches')}</span>` : `<nav class="crumbs" aria-label="Folder"><button class="btn link small" type="button" data-cwd="">Home folder</button>${crumbs.map((c, i) => `<span>/</span><button class="btn link small" type="button" data-cwd="${esc(crumbs.slice(0, i + 1).join('/'))}">${esc(c)}</button>`).join('')}</nav>`}
+        <div class="rows filelist">${shown.map((x) => {
+          const inside = covered(x.path);
+          return `<div class="filerow"><input type="checkbox" data-sel="${esc(x.path)}" aria-label="Pick ${esc(x.path)}" ${inside || f.sel.has(x.path) ? 'checked' : ''} ${inside ? 'disabled' : ''}>
+            ${x.dir ? `<button type="button" class="dirname" data-cwd="${esc(x.path)}">${ic('folder')}<span>${esc(x.name)}</span></button>` : `<span class="filename mono" title="${esc(x.path)}">${esc(x.name)}</span>`}
+            <span class="num">${x.dir ? `${plural(x.count, 'file')} · ${mb(x.bytes)}` : x.bytes === null ? 'in the vault' : mb(x.bytes)}</span></div>`;
+        }).join('') || '<p class="muted empty">No files match.</p>'}</div>
+        ${items.length > shown.length ? `<span class="num">Showing the first ${n(shown.length)} of ${n(items.length)}. Search to narrow it down.</span>` : ''}
+      </div>
+      ${picked.sensitive ? `<div class="note warn">${ic('key')}<span><b>Your selection includes sign-ins or files with keys.</b> They are copied out readable, so delete the copy when you're done.</span></div>` : ''}
+      <div class="field stack"><label class="label" for="files-to">Copy into</label>
+        <div class="pathrow"><div class="path">${ic('folder')}<input id="files-to" value="${esc(tilde(f.to))}" spellcheck="false" autocomplete="off"></div><button class="btn" type="button" data-choose="files">Choose folder…</button></div>
+        <span class="num">A new folder is made inside it. Nothing is replaced.</span></div>
+      ${errorNote()}
+      <div class="actions"><button class="btn primary" type="button" id="files-copy" ${picked.count ? '' : 'disabled'}>${ic('copy')}${picked.count ? `Copy ${plural(picked.count, 'file')} · ${mb(picked.bytes)}` : 'Pick files to copy'}</button>
+        ${f.sel.size ? '<button class="btn link" type="button" id="files-none">Clear selection</button>' : ''}<button class="btn link" type="button" data-go="backupList">Back</button></div>
+      <p class="muted" style="font-size:13px">Git, SSH, VS Code and shell files come back with a full restore, not here.</p>`;
   },
 
   jobRun() {
@@ -381,7 +446,7 @@ const views = {
   },
 
   importReview() {
-    const { plan } = S.imp;
+    const { plan, snapshot } = S.imp;
     const m = plan.manifest;
     const rows = S.imp.rows;
     const found = rows.filter((r) => r.exists).length;
@@ -391,7 +456,7 @@ const views = {
     const ext = m.dev?.vscodeExtensions?.length || 0;
     const files = (m.claude?.fileCount || 0) + (m.codex?.fileCount || 0);
     return `
-      <header><h2>${rows.length ? 'Check where your projects live here' : 'Check and import'}</h2><p>${rows.length ? 'Paths from your old computer are rewritten so history and settings point at the right folders. Edit any folder that lives somewhere else here.' : 'This file has no project folders to rewrite.'}</p></header>
+      <header><h2>${rows.length ? 'Check where your projects live here' : snapshot ? 'Check and restore' : 'Check and import'}</h2><p>${rows.length ? 'Paths from the computer it was made on are rewritten so history and settings point at the right folders. Edit any folder that lives somewhere else here.' : `This ${snapshot ? 'snapshot' : 'file'} has no project folders to rewrite.`}</p></header>
       <dl class="facts">
         <dt>From</dt><dd>${esc(OS[m.source.platform] || m.source.platform)} · <span class="mono">${esc(m.source.home)}</span> · ${esc(when(m.createdAt))}</dd>
         <dt>Contains</dt><dd>${[m.claude && `Claude Code (${plural(m.claude.fileCount, 'file')})`, m.codex && `Codex (${plural(m.codex.fileCount, 'file')})`, m.includesHistory ? 'chat history' : 'no chat history', m.dev?.items.length && `developer setup (${m.dev.items.map((i) => esc(i.label)).join(', ')})`].filter(Boolean).join(', ')}</dd>
@@ -410,20 +475,20 @@ const views = {
           <td><input id="to-${i}" data-row="${i}" class="${r.exists ? '' : 'miss'}" value="${esc(r.to)}" aria-label="Folder on this computer for ${esc(r.from)}" spellcheck="false" autocomplete="off"></td>
           <td id="st-${i}">${status(r)}</td></tr>`).join('')}
         </tbody></table></div>
-      ${rows.length - found ? `<div class="note warn">${ic('alert')}<span><b>${plural(rows.length - found, 'folder isn’t', 'folders aren’t')} on this computer yet.</b> Type where ${rows.length - found === 1 ? 'it lives' : 'they live'}, or import anyway and clone ${rows.length - found === 1 ? 'it' : 'them'} to that path later.</span></div>` : ''}` : ''}
+      ${rows.length - found ? `<div class="note warn">${ic('alert')}<span><b>${plural(rows.length - found, 'folder isn’t', 'folders aren’t')} on this computer yet.</b> Type where ${rows.length - found === 1 ? 'it lives' : 'they live'}, or carry on and clone ${rows.length - found === 1 ? 'it' : 'them'} to that path later.</span></div>` : ''}` : ''}
       ${plan.unknownClaudeProjects.length ? `<p class="muted" style="font-size:13px">${plural(plan.unknownClaudeProjects.length, 'older Claude history folder')} with no known project path will be copied under ${plan.unknownClaudeProjects.length === 1 ? 'its' : 'their'} old name.</p>` : ''}
-      ${m.warnings.length ? `<div class="note warn">${ic('alert')}<span><b>From the old computer:</b><ul>${m.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
-      ${m.errors?.length ? `<div class="note warn">${ic('alert')}<span><b>This file is incomplete.</b> The old computer couldn't read ${plural(m.errors.length, 'file')}, so ${m.errors.length === 1 ? 'it isn\u2019t' : 'they aren\u2019t'} included.</span></div>` : ''}
+      ${m.warnings.length ? `<div class="note warn">${ic('alert')}<span><b>${snapshot ? 'Noted when the snapshot was taken:' : 'From the old computer:'}</b><ul>${m.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></span></div>` : ''}
+      ${m.errors?.length ? `<div class="note warn">${ic('alert')}<span><b>This ${snapshot ? 'snapshot' : 'file'} is incomplete.</b> ${snapshot ? 'It' : 'The old computer'} couldn't read ${plural(m.errors.length, 'file')}, so ${m.errors.length === 1 ? 'it isn\u2019t' : 'they aren\u2019t'} included.</span></div>` : ''}
       ${plan.invalidNames?.length ? `<div class="note warn">${ic('alert')}<span><b>${plural(plan.invalidNames.length, 'file')} can't be created on this computer and will be skipped.</b><ul class="left-out">${plan.invalidNames.map((x) => `<li>${esc(x.path)}: ${esc(x.problem)}</li>`).join('')}</ul></span></div>` : ''}
       ${ext ? `<div class="rows"><label class="pick"><input type="checkbox" id="c-ext" ${S.imp.installExtensions ? 'checked' : ''}><span class="t"><b>Install ${plural(ext, 'VS Code extension')}</b><span>Uses the VS Code "code" command. If VS Code isn't installed yet, you get the command to run later.</span></span><span></span></label></div>` : ''}
-      <div class="rows"><label class="pick"><input type="checkbox" id="c-replace" ${S.imp.replace ? 'checked' : ''}><span class="t"><b>Replace the chats on this computer</b><span>Off: chats already here are kept, the file's chats are added, and where both have the same chat the newer one wins. On: the file's chats, prompt history and Codex databases replace this computer's.</span></span><span></span></label></div>
-      ${m.vault ? vaultUnlock(m.vault) : secretsNote(m.strippedSecrets, 'review')}
+      <div class="rows"><label class="pick"><input type="checkbox" id="c-replace" ${S.imp.replace ? 'checked' : ''}><span class="t"><b>Replace the chats on this computer</b><span>Off: chats already here are kept, the ${snapshot ? 'snapshot' : 'file'}'s chats are added, and where both have the same chat the newer one wins. On: the ${snapshot ? 'snapshot' : 'file'}'s chats, prompt history and Codex databases replace this computer's.</span></span><span></span></label></div>
+      ${snapshot ? '' : m.vault ? vaultUnlock(m.vault) : secretsNote(m.strippedSecrets, 'review')}
       ${runningNote(S.imp.running, true)}
       ${needNote(plan, S.imp.freeBytes)}
       ${errorNote()}
-      <div class="actions"><button class="btn primary" type="button" id="do-import">${ic('import')}${S.imp.running?.length ? 'I closed them, import' : `Import ${plural(files, 'file')}`}</button>${
-        S.imp.running?.length || S.imp.checkFailed ? `<button class="btn" type="button" id="import-anyway">Import anyway</button>` : ''
-      }<button class="btn link" type="button" data-go="importOpen">Back</button></div>`;
+      <div class="actions"><button class="btn primary" type="button" id="do-import">${ic(snapshot ? 'undo' : 'import')}${S.imp.running?.length ? `I closed them, ${snapshot ? 'restore' : 'import'}` : `${snapshot ? 'Restore' : 'Import'} ${plural(files, 'file')}`}</button>${
+        S.imp.running?.length || S.imp.checkFailed ? `<button class="btn" type="button" id="import-anyway">${snapshot ? 'Restore' : 'Import'} anyway</button>` : ''
+      }<button class="btn link" type="button" data-go="${snapshot ? 'backupList' : 'importOpen'}">Back</button></div>`;
   },
 
   importRun() {
@@ -465,11 +530,23 @@ const views = {
   },
 
   undoPick() {
-    const b = S.state?.backups ?? [];
+    const c = S.copies;
+    const u = S.undo;
+    const total = (c || []).reduce((a, x) => a + x.bytes, 0);
+    const row = (x) => {
+      const ask = u?.ask?.dir === x.dir ? u.ask.what : null;
+      const off = u?.busy ? 'disabled' : '';
+      return `<div class="copyrow"><span class="nm">${ic('undo')}<span>${esc(when(x.info.createdAt))}<br><span class="muted">${esc(ago(x.info.createdAt))}</span></span></span><span class="num">${mb(x.bytes)}</span>
+        <span class="rowbtns"><button class="btn small ${ask === 'undo' ? 'primary' : ''}" type="button" data-undo="${esc(x.dir)}" ${off}>${ic('undo')}${ask === 'undo' ? 'Click again to put it back' : 'Put it back'}</button>
+        <button class="btn small ${ask === 'delete' ? 'danger' : ''}" type="button" data-delcopy="${esc(x.dir)}" ${off}>${ic('trash')}${ask === 'delete' ? 'Click again to delete for good' : 'Delete'}</button></span></div>`;
+    };
     return `
-      <header><h2>Undo an import</h2><p>Puts back the files that were here before an import. The files the import wrote are moved aside, not deleted.</p></header>
-      <div class="rows">${b.map((x) => `<div class="detect"><span class="nm">${ic('undo')}${esc(when(x.info.createdAt))}</span><span class="muted mono">${esc(tilde(x.dir))}</span><button class="btn small" type="button" data-undo="${esc(x.dir)}">Restore</button></div>`).join('')}</div>
-      ${S.undo?.done ? `<div class="note ok">${ic('check')}<span><b>Restored.</b> What was there is kept in <span class="mono">${esc(tilde(S.undo.done.setAsideDir))}</span>.</span></div>` : ''}
+      <header><h2>Undo an import or restore</h2><p>Each import or restore first made a copy of what was here. Putting one back moves the current files aside; they are not deleted.</p></header>
+      ${!c ? '<p class="loading">Adding up the sizes…</p>' : c.length ? `<div class="rows">${c.map(row).join('')}</div>
+      <p class="num">${plural(c.length, 'copy', 'copies')}, ${mb(total)} in <span class="mono">~/.agent-move-backups</span></p>
+      <div class="note">${ic('shield')}<span>Once everything works, you can delete old copies to free up space. After that, the import they belong to can't be undone.</span></div>` : '<p class="muted">There is nothing to undo.</p>'}
+      ${u?.busy ? `<p class="muted" role="status">${esc(u.busy)}</p>` : ''}
+      ${u?.done ? `<div class="note ok" role="status">${ic('check')}<span><b>Put back.</b> What was there is kept in <span class="mono">${esc(tilde(u.done.setAsideDir))}</span>.</span></div>` : ''}
       ${errorNote()}
       <div class="actions"><button class="btn link" type="button" data-go="home">Back</button></div>`;
   },
@@ -479,8 +556,45 @@ const views = {
   },
 };
 
+/* ---------- files in a snapshot ---------- */
+/** The folders and files directly in the open folder, with what each folder holds. */
+function listFolder(f) {
+  const prefix = f.cwd ? f.cwd + '/' : '';
+  const out = new Map();
+  for (const [p, size] of f.all) {
+    if (!p.startsWith(prefix)) continue;
+    const rest = p.slice(prefix.length);
+    const cut = rest.indexOf('/');
+    const name = cut < 0 ? rest : rest.slice(0, cut);
+    const it = out.get(name) ?? { name, path: prefix + name, dir: cut >= 0, count: 0, bytes: cut < 0 && size === null ? null : 0 };
+    it.count++;
+    if (size !== null) it.bytes += size;
+    out.set(name, it);
+  }
+  return [...out.values()].sort((a, b) => b.dir - a.dir || a.name.localeCompare(b.name, undefined, { numeric: true }));
+}
+function searchFiles(f) {
+  const words = f.q.toLowerCase().split(/\s+/).filter(Boolean);
+  return f.all.filter(([p]) => words.every((w) => p.toLowerCase().includes(w))).map(([p, bytes]) => ({ name: p, path: p, dir: false, count: 1, bytes }));
+}
+function selectedFiles(f) {
+  let count = 0, bytes = 0, sensitive = false;
+  if (f.sel.size)
+    for (const [p, size] of f.all) {
+      let hit = f.sel.has(p);
+      for (let i = p.indexOf('/'); !hit && i > 0; i = p.indexOf('/', i + 1)) hit = f.sel.has(p.slice(0, i));
+      if (!hit) continue;
+      count++;
+      bytes += size || 0;
+      if (f.keys.has(p)) sensitive = true;
+    }
+  return { count, bytes, sensitive };
+}
+
 function resultNote(r) {
   if (!r) return '';
+  if (r.kind === 'files')
+    return `<div class="note ok">${ic('check')}<span><b>Copied ${plural(r.data.count, 'file')}</b> to <span class="mono">${esc(tilde(r.data.to))}</span>. <button class="btn small" type="button" data-reveal="${esc(r.data.to)}">${ic('open')}${revealLabel()}</button></span></div>`;
   if (r.kind === 'snapshot') {
     const st = r.data.stats;
     return `<div class="note ok">${ic('check')}<span><b>Snapshot taken.</b> ${plural(st.files, 'file')} (${mb(st.bytes)}); ${n(st.unchangedFiles)} unchanged, ${mb(st.newBytes)} added.${
@@ -488,7 +602,7 @@ function resultNote(r) {
   }
   if (r.kind === 'verify') {
     const v = r.data;
-    if (v.ok) return `<div class="note ok">${ic('check')}<span><b>All ${plural(v.snapshots, 'snapshot')} can be restored.</b> Every piece was read and checked.</span></div>`;
+    if (v.ok) return `<div class="note ok">${ic('check')}<span><b>${v.snapshots === 1 ? 'The snapshot' : `All ${n(v.snapshots)} snapshots`} can be restored.</b> Every piece was read and checked.</span></div>`;
     return `<div class="note bad">${ic('alert')}<span><b>Some backups are damaged.</b><ul>${[
       ...v.unreadableSnapshots.map((id) => `<li>Snapshot ${esc(id)}: its file list can't be read.</li>`),
       ...(v.unreadableIndexes.length ? [`<li>${plural(v.unreadableIndexes.length, 'index file')} can't be read.</li>`] : []),
@@ -503,7 +617,7 @@ function resultNote(r) {
   if (r.kind === 'restore') {
     const d = r.data;
     return `<div class="note ok">${ic('check')}<span><b>Restored the snapshot from ${esc(when(d.snapshot.createdAt))}.</b> ${plural(d.filesWritten, 'file')} written${d.fromVault?.length ? ', keys and sign-ins included' : ''}.${
-      d.backupDir && d.backedUp?.length ? ` What was here before is in <span class="mono">${esc(tilde(d.backupDir))}</span>; "Undo an import" on the start screen puts it back.` : ''}${
+      d.backupDir && d.backedUp?.length ? ` What was here before is in <span class="mono">${esc(tilde(d.backupDir))}</span>; The start screen has the button to undo this.` : ''}${
       d.warnings?.length ? `<ul>${d.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul>` : ''}</span></div>`;
   }
   return '';
@@ -556,8 +670,8 @@ function secretsPicker(e) {
     <div class="vault stack">
       ${e.generated
         ? `<div class="note ok">${ic('key')}<span><b>Your vault password:</b> <span class="mono">${esc(e.password)}</span><br>Write it down now. It isn't stored anywhere, and you need it on the new computer.</span></div>`
-        : `<div class="pwrow"><div class="path">${ic('key')}<input id="pw1" type="password" value="${esc(e.password)}" placeholder="Vault password" autocomplete="new-password" aria-label="Vault password"></div>
-           <div class="path">${ic('key')}<input id="pw2" type="password" value="${esc(e.password2)}" placeholder="Type it again" autocomplete="new-password" aria-label="Type the vault password again"></div></div>
+        : `<div class="pwrow">${pwBox('pw1', e.password, 'Vault password', 'new-password')}
+           ${pwBox('pw2', e.password2, 'Type it again', 'new-password')}</div>
            <span class="num" id="pw-hint">${esc(pwHint(e))}</span>`}
       <div><button class="btn small" type="button" id="gen-pw">${e.generated ? 'Make another' : 'Make one for me'}</button></div>
       <label class="pick"><input type="checkbox" id="c-logins" ${e.logins ? 'checked' : ''}><span class="t"><b>Include sign-ins</b><span>Your Claude Code and Codex logins, so you don't sign in again. The old computer may get signed out when the new one refreshes them.</span></span><span></span></label>
@@ -583,7 +697,7 @@ function vaultNote(v, where) {
 
 function vaultUnlock(v) {
   return `<div class="stack"><label class="label" for="vault-pw">Vault password</label>
-    <div class="path">${ic('key')}<input id="vault-pw" type="password" value="${esc(S.imp.vaultPassword || '')}" placeholder="The password you set on the old computer" autocomplete="current-password"></div>
+    ${pwBox('vault-pw', S.imp.vaultPassword || '', 'The password you set on the old computer', 'current-password')}
     <span class="num">Unlocks ${plural(v.files.length, 'file')} with your keys${v.logins ? ' and sign-ins' : ''}. Leave it empty to import without them.</span></div>`;
 }
 
@@ -606,7 +720,7 @@ function secretsNote(list, where) {
 const PHASE = { collect: 'Collecting', pack: 'Packing', unpack: 'Opening the file', backup: 'Backing up current files', write: 'Writing' };
 const TOOL = { claude: 'Claude Code', codex: 'Codex' };
 function progressText(e) {
-  if (!e) return 'Starting…';
+  if (!e) return S.run?.noProgress ? 'Working…' : 'Starting…';
   const phase = S.run?.phaseNames?.[e.phase] || PHASE[e.phase] || e.phase;
   const what = [phase, e.tool && TOOL[e.tool]].filter(Boolean).join(' ');
   const count = e.total > 1 ? ` · ${n(e.done)} of ${plural(e.total, 'file')}` : '';
@@ -625,10 +739,17 @@ function eta(e) {
   if (left < 45) return ' · under a minute left';
   return ` · about ${Math.round(left / 60)} min left`;
 }
+const fracOf = (e) => (!e ? 0 : e.bytesTotal ? Math.min(1, (e.bytesDone || 0) / e.bytesTotal) : e.total ? e.done / e.total : 0);
+/** The tab title carries the progress, so a long job can be watched from another tab. */
+function setTitle() {
+  const running = jobShowing() && S.screen !== 'closed' && S.run;
+  const e = running && S.run.last;
+  document.title = !running ? 'agent-move' : `${e ? `${Math.floor(fracOf(e) * 100)}% · ` : ''}${S.run.title || (S.screen === 'exportRun' ? 'Saving the file' : 'Importing')} · agent-move`;
+}
 function progressBlock() {
   const e = S.run?.last;
-  const frac = e ? (e.bytesTotal ? (e.bytesDone || 0) / e.bytesTotal : e.total ? e.done / e.total : 0) : 0;
-  return `<div class="progress"><div class="bar"><i id="bar" style="width:${(frac * 100).toFixed(1)}%"></i></div>
+  const frac = fracOf(e);
+  return `<div class="progress"><div class="bar ${e ? '' : 'waiting'}" id="barbox" role="progressbar" aria-label="Progress" aria-valuemin="0" aria-valuemax="100" ${e ? `aria-valuenow="${Math.floor(frac * 100)}"` : ''}><i id="bar" style="width:${(frac * 100).toFixed(1)}%"></i></div>
     <span class="num" id="prog">${esc(progressText(e))}</span><span class="num mono" id="prog-path">${esc(e?.path ?? '')}</span>
     <span class="num muted" id="prog-time" aria-live="off">${esc(runClock())}</span></div>`;
 }
@@ -658,7 +779,10 @@ function onProgress(e) {
   S.run.lastAt = Date.now();
   const bar = $('#bar');
   if (!bar) return;
-  const frac = e.bytesTotal ? (e.bytesDone || 0) / e.bytesTotal : e.total ? e.done / e.total : 0;
+  const frac = fracOf(e);
+  $('#barbox').classList.remove('waiting');
+  $('#barbox').setAttribute('aria-valuenow', String(Math.floor(frac * 100)));
+  setTitle();
   bar.style.width = `${(frac * 100).toFixed(1)}%`;
   $('#prog').textContent = progressText(e);
   $('#prog-path').textContent = e.path ?? '';
@@ -745,6 +869,7 @@ async function uploadAndOpen(f) {
 }
 
 const checkTimers = {};
+let searchTimer;
 function onRowEdit(i, value) {
   const r = S.imp.rows[i];
   r.to = value;
@@ -773,6 +898,7 @@ function onRowEdit(i, value) {
 
 async function doImport(allowRunning = false) {
   const maps = S.imp.rows.filter((r) => r.to.trim() && r.to.trim() !== r.planned).map((r) => ({ from: r.from, to: r.to.trim() }));
+  if (S.imp.snapshot) return bkJob('restore', { id: S.imp.snapshot.id, maps, allowRunning, installExtensions: !!S.imp.installExtensions, replace: !!S.imp.replace });
   try {
     const vaultPassword = S.imp.vaultPassword || undefined;
     const { job } = await api('/api/import', { file: S.imp.file, maps, allowRunning, installExtensions: !!S.imp.installExtensions, replace: !!S.imp.replace, ...(vaultPassword ? { vaultPassword } : {}) });
@@ -811,7 +937,8 @@ async function bkOpen() {
     b.creating = false;
     b.password2 = '';
     const list = b.snaps === null || res.snapshots.length ? res : await api('/api/repo/open', bkBody());
-    Object.assign(b, { snaps: list.snapshots, packBytes: list.packBytes || 0, running: list.running || null, busy: false });
+    Object.assign(b, { snaps: list.snapshots, packBytes: list.packBytes || 0, busy: false });
+    noteSnapshots(list.snapshots);
     S.state.repo = b.dir;
     go('backupList');
   } catch (err) {
@@ -823,43 +950,126 @@ async function bkOpen() {
 
 async function bkRefresh() {
   const res = await api('/api/repo/open', bkBody());
-  Object.assign(S.bk, { snaps: res.snapshots, packBytes: res.packBytes || 0, running: res.running || null });
+  Object.assign(S.bk, { snaps: res.snapshots, packBytes: res.packBytes || 0 });
+  noteSnapshots(res.snapshots);
+}
+/** Keep the start screen's "last snapshot" in step with the list just read. */
+function noteSnapshots(snaps) {
+  S.state.lastSnapshot = { dir: S.bk.dir, connected: true, count: snaps.length, lastAt: snaps[0]?.createdAt ?? null };
+}
+
+/** Look at where a snapshot would go before restoring it: the same check an import file gets. */
+async function bkReview(id) {
+  S.bk.opening = `restore ${id}`;
+  S.error = null;
+  render();
+  try {
+    const res = await api('/api/repo/plan', bkBody({ id }));
+    S.imp = { file: '', label: '', isUpload: false, snapshot: { id }, plan: res.plan, rows: rowsFromPlan(res.plan), freeBytes: res.freeBytes, running: res.running, busy: false, installExtensions: false };
+    S.bk.opening = null;
+    go('importReview');
+  } catch (err) {
+    S.bk.opening = null;
+    S.error = err.message;
+    render();
+  }
+}
+
+async function bkFiles(id) {
+  S.bk.opening = `files ${id}`;
+  S.error = null;
+  render();
+  try {
+    const res = await api('/api/repo/files', bkBody({ id }));
+    S.files = { id, createdAt: res.createdAt, host: res.host, all: res.files, keys: new Set(res.keys), cwd: '', q: '', sel: new Set(), to: S.files?.to || dirOf(S.state.defaultOut) };
+    S.bk.opening = null;
+    go('backupFiles');
+  } catch (err) {
+    S.bk.opening = null;
+    S.error = err.message;
+    render();
+  }
+}
+
+async function loadCopies() {
+  try {
+    S.copies = (await api('/api/backups')).backups;
+    if (S.state) S.state.backups = S.copies;
+  } catch (err) {
+    S.copies ??= [];
+    S.error = err.message;
+  }
+  if (S.screen === 'undoPick') render();
+}
+
+/** Put back or delete a copy made before an import: the first click asks, the second does it. */
+async function copyAction(what, dir) {
+  if (S.undo?.busy) return;
+  S.error = null;
+  if (S.undo?.ask?.dir !== dir || S.undo.ask.what !== what) {
+    S.undo = { ask: { dir, what } };
+    return render();
+  }
+  S.undo = { busy: what === 'undo' ? 'Putting the files back. This can take a few minutes…' : 'Deleting…' };
+  render();
+  try {
+    if (what === 'undo') S.undo = { done: await api('/api/undo', { dir }) };
+    else {
+      await api('/api/backups/delete', { dir });
+      S.undo = null;
+      S.info = 'Deleted that copy.';
+    }
+  } catch (err) {
+    S.undo = null;
+    S.error = err.message;
+  }
+  await loadCopies();
 }
 
 const BK_JOBS = {
+  files: { path: '/api/repo/restore-files', title: 'Copying the files', sub: 'They go into a new folder. Nothing you use now is changed.', cancelNote: CANCEL_NOTES.files, phaseNames: { unpack: 'Copying' } },
   snapshot: { path: '/api/repo/snapshot', title: 'Taking a snapshot', sub: 'Only what changed since the last snapshot is stored. The first one reads everything and can take 10 minutes or more.', cancelNote: 'Cancelling stops safely. Earlier snapshots are not touched.', phaseNames: { collect: 'Reading', pack: 'Saving' } },
   verify: { path: '/api/repo/verify', title: 'Checking the backups', sub: 'Every piece of every snapshot is read, decrypted and checked.', cancelNote: 'Cancelling only stops the check.', phaseNames: { unpack: 'Checked' }, body: { full: true } },
-  prune: { path: '/api/repo/prune', title: 'Cleaning up', sub: 'Removing old snapshots and the space only they used.', cancelNote: CANCEL_NOTES.prune },
+  prune: { path: '/api/repo/prune', title: 'Cleaning up', sub: 'Removing old snapshots and the space only they used.', cancelNote: CANCEL_NOTES.prune, noProgress: true },
   restore: { path: '/api/repo/restore', title: 'Restoring the snapshot', sub: 'Backing up what is here now, then writing the files from the snapshot.', cancelNote: 'Cancelling puts your current files back as they were.', phaseNames: { unpack: 'Reading the snapshot' } },
 };
 
 async function bkJob(kind, extra = {}) {
   const j = BK_JOBS[kind];
   S.bk.result = null;
-  S.bk.confirmRestore = null;
+  let back = kind === 'files' ? 'backupFiles' : kind === 'restore' ? 'importReview' : 'backupList'; // where a failure returns to
+  // Show the job at once: opening the folder takes a moment, and another click meanwhile would get lost.
+  S.run = newRun(null, { title: j.title, sub: j.sub, cancelNote: j.cancelNote, phaseNames: j.phaseNames, noProgress: j.noProgress });
+  go('backupRun');
   try {
     const { job } = await api(j.path, bkBody({ ...(j.body || {}), ...extra }));
-    S.run = newRun(job, { title: j.title, sub: j.sub, cancelNote: j.cancelNote, phaseNames: j.phaseNames });
-    go('backupRun');
+    S.run.job = job;
+    const cancel = $('#cancel-job');
+    if (cancel) cancel.disabled = false;
     const data = await follow(job, onProgress);
     S.bk.result = { kind, data };
+    back = 'backupList';
   } catch (err) {
     if (err.busyJob) return; // the running job is shown instead
-    if (err.name === 'AbortError') S.info = kind === 'restore' ? 'The restore was cancelled. Your files are as they were before.' : 'Stopped. Nothing already saved was changed.';
+    if (err.name === 'AbortError') S.info = kind === 'restore' ? 'The restore was cancelled. Your files are as they were before.' : kind === 'files' ? 'Cancelled. The files copied so far were removed.' : 'Stopped. Nothing already saved was changed.';
     else if (err.name === 'AgentsRunningError') {
-      S.bk.running = err.running;
+      S.imp.running = err.running;
       S.error = 'Close Claude Code and Codex, then press Restore again.';
+    } else if (err.name === 'ProcessCheckError') {
+      S.imp.checkFailed = true;
+      S.error = "Couldn't check whether Claude Code or Codex is open. Close them, then press Restore anyway.";
     } else if (err.name === 'NotEnoughSpaceError') S.error = `This drive is too full. It needs about ${mb(err.needed)} and ${mb(err.free)} is free.`;
     else S.error = err.message;
   }
   const keep = { error: S.error, info: S.info };
   try {
     await bkRefresh();
-    if (kind === 'restore') S.state.backups = (await api('/api/state')).backups;
+    if (kind === 'restore') S.state.backups = (await api('/api/backups')).backups;
   } catch {
     /* keep the old list */
   }
-  S.screen = 'backupList';
+  S.run = null;
+  go(back);
   Object.assign(S, keep);
   render();
 }
@@ -927,9 +1137,15 @@ function pickClose() {
   pickGen++;
   S.pick = null;
 }
+function pickCancel() {
+  const { target } = S.pick;
+  pickClose();
+  render();
+  $(`[data-choose="${target}"]`)?.focus();
+}
 function pickOpen(target) {
   if (target === 'out') S.exp.out = $('#out')?.value.trim() || S.exp.out;
-  const start = target === 'out' ? dirOf(S.exp.out) : S.bk.dir && !S.bk.creating ? S.bk.dir : dirOf(S.bk.dir);
+  const start = target === 'files' ? S.files.to : target === 'out' ? dirOf(S.exp.out) : S.bk.dir && !S.bk.creating ? S.bk.dir : dirOf(S.bk.dir);
   pickGen++;
   S.pick = { target, path: start, dirs: [], places: [] };
   return pickLoad(start);
@@ -940,9 +1156,11 @@ function pickUse() {
   const dir = p.path.replace(/[\\/]+$/, '') || p.path;
   const join = (a, b) => (a.endsWith(sep) ? a + b : a + sep + b);
   if (p.target === 'out') S.exp.out = join(dir, baseOf(S.exp.out) || baseOf(S.state.defaultOut));
+  else if (p.target === 'files') S.files.to = dir;
   else S.bk.dir = S.bk.creating && baseOf(dir) !== 'agent-move-repo' ? join(dir, 'agent-move-repo') : dir;
   pickClose();
   render();
+  $(`[data-choose="${p.target}"]`)?.focus();
 }
 
 /* ---------- a job started earlier (another tab, or before a refresh) ---------- */
@@ -950,7 +1168,7 @@ async function attachJob(j) {
   if (!j || (S.run?.job === j.id && S.run.following)) return;
   pickClose();
   S.run = { job: j.id, kind: j.kind, title: j.title, detail: j.detail, last: j.last, startedAt: j.startedAt, lastAt: j.lastAt || j.startedAt, following: true,
-    phaseNames: j.kind === 'verify' ? { unpack: 'Checked' } : j.kind === 'snapshot' ? { collect: 'Reading', pack: 'Saving' } : j.kind === 'restore' ? { unpack: 'Reading the snapshot' } : undefined };
+    phaseNames: j.kind === 'verify' ? { unpack: 'Checked' } : j.kind === 'snapshot' ? { collect: 'Reading', pack: 'Saving' } : j.kind === 'restore' ? { unpack: 'Reading the snapshot' } : j.kind === 'files' ? { unpack: 'Copying' } : undefined, noProgress: j.kind === 'prune' };
   go('jobRun');
   let msg = null, failed = null, data = null;
   try {
@@ -983,15 +1201,14 @@ async function attachJob(j) {
     if (S.bk.password && S.bk.dir) {
       try {
         await bkRefresh();
-        S.screen = 'backupList';
-        return render();
+        return go('backupList');
       } catch {
         /* fall through */
       }
     }
     msg = `${j.title} finished. Open the backup folder to see the result.`;
   }
-  S.screen = ['snapshot', 'verify', 'prune', 'restore'].includes(j.kind) ? 'backup' : j.kind === 'export' ? 'exportPick' : j.kind === 'import' ? 'importOpen' : 'home';
+  go(['snapshot', 'verify', 'prune', 'restore', 'files'].includes(j.kind) ? 'backup' : j.kind === 'export' ? 'exportPick' : j.kind === 'import' ? 'importOpen' : 'home');
   if (j.kind === 'export' && msg) msg = 'Saving was cancelled. The half-written file was removed.';
   if (S.screen === 'backup') S.bk.dir ||= S.state?.repo || '';
   S.info = msg;
@@ -999,13 +1216,51 @@ async function attachJob(j) {
   render();
 }
 
+/** A way to find the focused control again after the screen is drawn anew. */
+function focusKey(el) {
+  if (!el || !$('#screen').contains(el)) return null;
+  if (el.id) return (r) => r.querySelector(`#${CSS.escape(el.id)}`);
+  if (el.type === 'radio') return (r) => r.querySelector(`input[name="${el.name}"][value="${el.value}"]`);
+  const [k] = Object.keys(el.dataset);
+  if (!k) return null;
+  const v = el.dataset[k];
+  return (r) => [...r.querySelectorAll('button, input')].find((x) => x.dataset[k] === v && x.tagName === el.tagName);
+}
+
+let drawn = null; // the screen drawn last
 function render() {
   rail();
+  setTitle();
   const v = views[S.screen] ?? views.home;
   const needsState = !['home', 'closed'].includes(S.screen) && !S.state;
+  const active = document.activeElement;
+  const find = focusKey(active);
+  const caret = find && ['text', 'password', 'search'].includes(active.type) ? [active.selectionStart, active.selectionEnd] : null;
   $('#screen').innerHTML = (needsState ? '<p class="loading">Looking at this computer…</p>' : v()) + (S.pick ? pickerView() : '');
   if (S.pick) $('#pick-list')?.focus();
+  else if (drawn && drawn !== S.screen) {
+    // A new screen: start keyboard and screen reader users at its heading.
+    const h = $('#screen h2');
+    h?.setAttribute('tabindex', '-1');
+    h?.focus({ preventScroll: true });
+  } else if (find) {
+    const el = find($('#screen'));
+    el?.focus({ preventScroll: true });
+    if (el && caret) el.setSelectionRange(...caret);
+  }
+  drawn = S.screen;
 }
+
+window.addEventListener('popstate', (e) => {
+  const want = e.state?.screen || 'home';
+  if (S.pick) pickClose();
+  // A job is on screen: stay with it (Cancel is the way out).
+  if (jobShowing()) return history.pushState({ screen: 'home' }, '');
+  S.screen = canShow(want) ? want : 'home';
+  S.error = S.info = null;
+  if (S.screen === 'undoPick') { S.undo = null; void loadCopies(); }
+  render();
+});
 
 document.addEventListener('click', async (e) => {
   const t = e.target.closest('button, [data-go]');
@@ -1021,7 +1276,11 @@ document.addEventListener('click', async (e) => {
     return;
   }
   if (t.dataset.go) {
-    if (t.dataset.go === 'undoPick') S.undo = null;
+    if (t.dataset.go === 'undoPick') {
+      S.undo = null;
+      S.copies = null;
+      void loadCopies();
+    }
     if (t.dataset.go === 'backup') {
       if (S.bk.snaps && S.bk.password) return go('backupList');
       S.bk.dir ||= S.state?.repo || S.state?.repoSuggestion || '';
@@ -1032,29 +1291,26 @@ document.addEventListener('click', async (e) => {
   if (t.dataset.choose) return pickOpen(t.dataset.choose);
   if (t.dataset.pick) return pickLoad(t.dataset.pick);
   if (t.id === 'pick-use') return pickUse();
-  if (t.id === 'pick-cancel') {
-    pickClose();
-    return render();
-  }
+  if (t.id === 'pick-cancel') return pickCancel();
   if (t.dataset.copy !== undefined) return copy(t.dataset.copy, t);
   if (t.dataset.reveal) return api('/api/reveal', { path: t.dataset.reveal }).catch(() => {});
-  if (t.dataset.restore) {
-    if (S.bk.confirmRestore !== t.dataset.restore) {
-      S.bk.confirmRestore = t.dataset.restore;
-      return render();
-    }
-    return bkJob('restore', { id: t.dataset.restore });
+  if (t.dataset.show) {
+    const id = t.dataset.show;
+    S.show[id] = !S.show[id];
+    $(`#${id}`).type = S.show[id] ? 'text' : 'password';
+    t.textContent = S.show[id] ? 'Hide' : 'Show';
+    t.setAttribute('aria-pressed', String(S.show[id]));
+    return;
   }
-  if (t.dataset.bundle) return openBundle(t.dataset.bundle, t.dataset.bundle.split(/[\\/]/).pop(), false);
-  if (t.dataset.undo) {
-    try {
-      S.undo = { done: await api('/api/undo', { dir: t.dataset.undo }) };
-      S.state.backups = (await api('/api/state')).backups;
-    } catch (err) {
-      S.error = err.message;
-    }
+  if (t.dataset.restore) return bkReview(t.dataset.restore);
+  if (t.dataset.files) return bkFiles(t.dataset.files);
+  if (t.dataset.cwd !== undefined) {
+    Object.assign(S.files, { cwd: t.dataset.cwd, q: '' });
     return render();
   }
+  if (t.dataset.bundle) return openBundle(t.dataset.bundle, t.dataset.bundle.split(/[\\/]/).pop(), false);
+  if (t.dataset.undo) return copyAction('undo', t.dataset.undo);
+  if (t.dataset.delcopy) return copyAction('delete', t.dataset.delcopy);
   switch (t.id) {
     case 'do-export':
       t.disabled = true;
@@ -1092,8 +1348,17 @@ document.addEventListener('click', async (e) => {
     case 'bk-prune':
       return bkJob('prune');
     case 'bk-lock':
-      Object.assign(S.bk, { password: '', password2: '', snaps: null, result: null, confirmRestore: null });
+      Object.assign(S.bk, { password: '', password2: '', snaps: null, result: null });
+      S.files = null;
+      S.show = {};
+      if (S.imp.snapshot) S.imp = { file: '', plan: null, rows: [] };
       return go('backup');
+    case 'files-none':
+      S.files.sel.clear();
+      return render();
+    case 'files-copy':
+      t.disabled = true;
+      return bkJob('files', { id: S.files.id, paths: [...S.files.sel], to: S.files.to });
     case 'drop':
       return $('#picker').click();
     case 'open-path': {
@@ -1129,7 +1394,14 @@ document.addEventListener('click', async (e) => {
 
 document.addEventListener('change', (e) => {
   const id = e.target.id;
-  if (id === 'c-claude') S.exp.claude = e.target.checked;
+  const sel = e.target.dataset.sel;
+  if (sel !== undefined) {
+    const set = S.files.sel;
+    if (e.target.checked) {
+      for (const x of set) if (x.startsWith(sel + '/')) set.delete(x); // the folder covers them now
+      set.add(sel);
+    } else set.delete(sel);
+  } else if (id === 'c-claude') S.exp.claude = e.target.checked;
   else if (id === 'c-codex') S.exp.codex = e.target.checked;
   else if (id === 'c-history') S.exp.history = e.target.checked;
   else if (e.target.name === 'secrets') S.exp.secrets = e.target.value;
@@ -1147,6 +1419,12 @@ document.addEventListener('change', (e) => {
 });
 document.addEventListener('input', (e) => {
   if (e.target.id === 'out') S.exp.out = e.target.value;
+  if (e.target.id === 'files-to') S.files.to = e.target.value;
+  if (e.target.id === 'files-q') {
+    S.files.q = e.target.value;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => S.screen === 'backupFiles' && render(), 150);
+  }
   if (e.target.id === 'pw1' || e.target.id === 'pw2') {
     S.exp[e.target.id === 'pw1' ? 'password' : 'password2'] = e.target.value;
     S.exp.generated = false;
@@ -1168,10 +1446,7 @@ document.addEventListener('input', (e) => {
   if (e.target.dataset.row !== undefined) onRowEdit(+e.target.dataset.row, e.target.value);
 });
 document.addEventListener('keydown', (e) => {
-  if (S.pick && e.key === 'Escape') {
-    pickClose();
-    return render();
-  }
+  if (S.pick && e.key === 'Escape') return pickCancel();
   if (S.pick && e.key === 'Enter' && e.target.id === 'pick-path') return pickLoad(e.target.value.trim());
   if (e.key === 'Enter' && e.target.id === 'bundle-path') $('#open-path')?.click();
   if (e.key === 'Enter' && ['bk-pw', 'bk-pw2'].includes(e.target.id) && !$('#bk-open')?.disabled) $('#bk-open').click();
@@ -1207,6 +1482,7 @@ function watchServer() {
 
 document.querySelectorAll('.theme-slot').forEach((s) => (s.innerHTML = themeSwitch()));
 applyTheme();
+history.replaceState({ screen: 'home' }, '');
 render();
 watchServer();
 loadState();
