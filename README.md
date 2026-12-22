@@ -146,6 +146,8 @@ agent-move prune                            # keep 7 daily, 4 weekly, 6 monthly 
 - Files are written once and never changed; a snapshot exists only once its file list is
   written, so a crash or Ctrl+C never damages earlier snapshots. Cleanup is two-phase: unused
   packs are marked and deleted by a later `prune` at least a day after.
+- In the app, **Get files** copies single files or folders out of a snapshot, and **Restore** lets
+  you check the project folders first.
 - A restore uses the same steps as `import`: the running-app check, a backup of what is there
   now (so `undo` works), path rewriting with `--map`, and rollback if anything fails.
 - Keep the backup folder on a local or USB drive for now; a cloud-synced folder can copy a

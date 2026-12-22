@@ -31,6 +31,14 @@ export async function listBackups(loc: Locations): Promise<BackupEntry[]> {
   return out;
 }
 
+/** Delete one backup made by import, for good. Only a folder that listBackups returns is accepted. */
+export async function deleteBackup(loc: Locations, dir: string): Promise<void> {
+  const target = path.resolve(dir);
+  if (!(await listBackups(loc)).some((e) => path.resolve(e.dir) === target)) throw new Error('That backup is not in ~/.agent-move-backups.');
+  if (!(await isRealDir(target))) throw new Error('That backup is a link to another place, so it was not deleted.');
+  await fsp.rm(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
 export interface RestoreResult {
   restored: string[];
   /** Where the files that were in place before the restore were moved. Nothing is deleted. */

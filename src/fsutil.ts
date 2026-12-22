@@ -26,6 +26,32 @@ export async function exists(p: string): Promise<boolean> {
   }
 }
 
+/**
+ * Run `fn` over `items`, at most `limit` at a time, keeping the results in order. On the first
+ * failure no new items start, and it rejects only once the running ones have settled, so the
+ * caller can clean up without anything still writing.
+ */
+export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  let error: unknown;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const i = next++;
+      try {
+        out[i] = await fn(items[i]!, i);
+      } catch (e) {
+        if (!failed) error = e;
+        failed = true;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failed) throw error;
+  return out;
+}
+
 /** List regular files under root. `skip(rel, isDir)` prunes files and whole folders. */
 export async function walk(root: string, skip: (rel: string, isDir: boolean) => boolean): Promise<WalkResult> {
   const out: WalkResult = { files: [], skipped: [], symlinks: [], errors: [] };
@@ -106,7 +132,8 @@ async function overReadOnly<T>(dest: string, fn: () => Promise<T>): Promise<T> {
 /** Copy a file, replacing a read-only file at dest and riding out a briefly locked one. */
 export async function copyFile(src: string, dest: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  await retryBusy(() => overReadOnly(dest, () => fsp.copyFile(src, dest)));
+  // Where the drive supports it (APFS, Btrfs, ReFS) this is an instant clone; elsewhere a normal copy.
+  await retryBusy(() => overReadOnly(dest, () => fsp.copyFile(src, dest, fs.constants.COPYFILE_FICLONE)));
 }
 
 /** Rename a file into place, replacing a read-only file at dest and riding out a briefly locked one. */
@@ -119,8 +146,9 @@ export async function renameOver(src: string, dest: string): Promise<void> {
  * to a folder is recreated as a junction on Windows: creating a symbolic link there needs admin
  * rights or Developer Mode, so fs.cp fails with EPERM on a normal account (e.g. when backing up a
  * ~/.claude whose skills are junctions). A file link that can't be recreated is copied as a file.
+ * `onFile` is told the size of each file before it is copied, and may throw to stop.
  */
-export async function copyTree(src: string, dest: string): Promise<void> {
+export async function copyTree(src: string, dest: string, onFile?: (bytes: number, src: string) => void): Promise<void> {
   const st = await fsp.lstat(src);
   if (st.isSymbolicLink()) {
     const target = await fsp.readlink(src);
@@ -143,10 +171,17 @@ export async function copyTree(src: string, dest: string): Promise<void> {
   }
   if (st.isDirectory()) {
     await fsp.mkdir(dest, { recursive: true });
-    for (const name of await fsp.readdir(src)) await copyTree(path.join(src, name), path.join(dest, name));
+    // Files a few at a time, folders one by one, so the number of open files stays small.
+    const entries = await fsp.readdir(src, { withFileTypes: true });
+    const copy = (e: fs.Dirent) => copyTree(path.join(src, e.name), path.join(dest, e.name), onFile);
+    await mapLimit(entries.filter((e) => !e.isDirectory()), 8, copy);
+    for (const e of entries) if (e.isDirectory()) await copy(e);
     return;
   }
-  if (st.isFile()) await copyFile(src, dest);
+  if (st.isFile()) {
+    onFile?.(st.size, src);
+    await copyFile(src, dest);
+  }
 }
 
 export async function writeFile(dest: string, data: string): Promise<void> {
@@ -251,6 +286,8 @@ export async function sizeOf(p: string): Promise<number> {
   if (st.isFile()) return st.size;
   if (!st.isDirectory()) return 0;
   let total = 0;
-  for (const e of await fsp.readdir(p).catch(() => [] as string[])) total += await sizeOf(path.join(p, e));
+  const entries = await fsp.readdir(p, { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
+  for (const n of await mapLimit(entries.filter((e) => !e.isDirectory()), 16, (e) => sizeOf(path.join(p, e.name)))) total += n;
+  for (const e of entries) if (e.isDirectory()) total += await sizeOf(path.join(p, e.name));
   return total;
 }

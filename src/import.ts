@@ -361,7 +361,9 @@ export async function importBundle(bundle: string | BundleSource, loc: Locations
     if (opts.backup) await requireFreeSpace(loc.home, plan.estimate.backupBytes, 'back up your current files');
     if (opts.backup) {
       progress({ phase: 'backup', done: 0, total: 1 });
-      backupDir = await backupTargets(loc, plan);
+      backupDir = await backupTargets(loc, plan, signal, (bytesDone, file) =>
+        progress({ phase: 'backup', done: 0, total: 1, path: file, bytesDone: Math.min(bytesDone, plan.estimate.backupBytes), bytesTotal: plan.estimate.backupBytes }),
+      );
       progress({ phase: 'backup', done: 1, total: 1 });
       const info = JSON.parse(await fsp.readFile(path.join(backupDir, BACKUP_INFO), 'utf8')) as BackupInfo;
       backedUp.push(...info.targets.filter((t) => t.existed).map((t) => t.path));
@@ -991,7 +993,7 @@ export interface BackupInfo {
   usedAt?: string;
 }
 
-async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string> {
+async function backupTargets(loc: Locations, plan: ImportPlan, signal?: AbortSignal, onBytes?: (done: number, file: string) => void): Promise<string> {
   const root = path.join(loc.home, '.agent-move-backups', timestamp());
   await fsp.mkdir(root, { recursive: true });
   const info: BackupInfo = { createdAt: new Date().toISOString(), targets: [] };
@@ -1002,13 +1004,25 @@ async function backupTargets(loc: Locations, plan: ImportPlan): Promise<string> 
     ...(plan.targets.home ?? []).map((p, i): [string, string] => [p, `home-${i + 1}`]),
     ...[...new Set((plan.targets.dev ?? []).map((d) => d.dest))].map((p, i): [string, string] => [p, `dev-${i + 1}`]),
   ];
-  for (const [target, name] of items) {
-    if (!target) continue;
-    const existed = await exists(target);
-    if (existed) await copyTree(target, path.join(root, name));
-    info.targets.push({ name, path: target, existed });
+  let copied = 0;
+  try {
+    for (const [target, name] of items) {
+      if (!target) continue;
+      const existed = await exists(target);
+      if (existed)
+        await copyTree(target, path.join(root, name), (size, file) => {
+          signal?.throwIfAborted();
+          onBytes?.(copied, file);
+          copied += size;
+        });
+      info.targets.push({ name, path: target, existed });
+    }
+    await writeFile(path.join(root, BACKUP_INFO), JSON.stringify(info, null, 2));
+  } catch (e) {
+    // Cancelled or out of space: nothing was changed yet, so an unfinished copy is of no use.
+    await removeQuietly(root);
+    throw e;
   }
-  await writeFile(path.join(root, BACKUP_INFO), JSON.stringify(info, null, 2));
   return root;
 }
 

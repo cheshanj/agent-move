@@ -214,6 +214,71 @@ export async function changeRepoPassword(dir: string, oldPassword: string, newPa
   await writeAtomic(path.join(repo.dir, REPO_HEADER), JSON.stringify(next, null, 2), 0o644);
 }
 
+/**
+ * Reads many pieces without opening and closing a pack for each one: a restore of 30,000 small
+ * files reads them from a few hundred packs.
+ */
+export class PieceReader {
+  private readonly packs = new Map<string, { fh: Promise<fsp.FileHandle>; users: number }>();
+
+  constructor(
+    private readonly repo: Repo,
+    private readonly keepOpen = 32,
+  ) {}
+
+  async read(id: string, at: PieceLocation): Promise<Buffer> {
+    let p = this.packs.get(at.pack);
+    if (p) this.packs.delete(at.pack); // set again below, so the map stays in order of last use
+    else {
+      p = { fh: fsp.open(this.repo.packPath(at.pack), 'r'), users: 0 };
+      p.fh.catch(() => {}); // reported to whoever awaits it below
+    }
+    this.packs.set(at.pack, p);
+    p.users++;
+    try {
+      const blob = Buffer.alloc(at.length);
+      const { bytesRead } = await (await p.fh).read(blob, 0, at.length, at.offset);
+      if (bytesRead !== at.length) throw new Error('pack is shorter than expected');
+      return await this.repo.openPiece(id, blob);
+    } finally {
+      p.users--;
+      await this.closeIdle(this.keepOpen);
+    }
+  }
+
+  /** Several pieces in order, reading and decrypting a few ahead. */
+  async *readAll(items: readonly { id: string; at: PieceLocation }[], ahead = 4): AsyncGenerator<Buffer> {
+    const queue: Promise<Buffer>[] = [];
+    let next = 0;
+    try {
+      while (next < items.length || queue.length) {
+        while (next < items.length && queue.length < ahead) {
+          const it = items[next++]!;
+          const p = this.read(it.id, it.at);
+          p.catch(() => {}); // reported when its turn comes
+          queue.push(p);
+        }
+        yield await queue.shift()!;
+      }
+    } finally {
+      await Promise.allSettled(queue);
+    }
+  }
+
+  private async closeIdle(keep: number): Promise<void> {
+    for (const [name, p] of this.packs) {
+      if (this.packs.size <= keep) return;
+      if (p.users) continue;
+      this.packs.delete(name);
+      await p.fh.then((fh) => fh.close()).catch(() => {});
+    }
+  }
+
+  async close(): Promise<void> {
+    await this.closeIdle(0);
+  }
+}
+
 export interface LockInfo {
   pid: number;
   host: string;
@@ -331,6 +396,11 @@ export class Repo {
 
   async readPiece(id: string, at: PieceLocation): Promise<Buffer> {
     return this.openPiece(id, await this.readRange(at.pack, at.offset, at.length));
+  }
+
+  /** Reads pieces while keeping recently used packs open. Close it when done. */
+  reader(): PieceReader {
+    return new PieceReader(this);
   }
 
   async writeIndex(packs: IndexDoc['packs']): Promise<string> {
