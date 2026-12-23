@@ -1061,12 +1061,13 @@ async function copyAction(what, dir) {
 
 async function changePassword() {
   const p = S.newPw;
+  const next = p.a; // the boxes can still be typed in while this runs
   p.busy = true;
   S.error = null;
   render();
   try {
-    await api('/api/repo/password', bkBody({ newPassword: p.a }));
-    S.bk.password = p.a;
+    await api('/api/repo/password', bkBody({ newPassword: next }));
+    S.bk.password = next;
     S.newPw = { a: '', b: '', busy: false };
     S.show = {};
     S.bk.result = { kind: 'password' };
