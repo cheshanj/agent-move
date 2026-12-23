@@ -1,12 +1,8 @@
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import * as tar from 'tar';
-import fs from 'node:fs';
-import { Transform } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
 import { parse as parseToml } from 'smol-toml';
-import { copyFile, copyTree, exists, renameOver, sha256File, sizeOf, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
+import { copyFile, copyTree, exists, modeOf, renameOver, setMode, sha256File, sizeOf, transformJsonl, walk, writeFile, timestamp } from './fsutil.js';
 import { mergeDb, remapDbPaths } from './sqlite.js';
 import { incomingChatIsNewer, mergeJsonlText, mergeKind, type MergeKind } from './merge.js';
 import { findRunningAgents, type RunningAgent } from './processes.js';
@@ -23,11 +19,14 @@ import {
   isSqliteFile,
   isStrongSecretKey,
   parseJsonLenient,
+  parseJsonc,
+  indentOf,
   shouldSkip,
   windowsNameProblem,
   CLAUDE_LOGIN_KEYS,
 } from './rules.js';
 import { VAULT_FILE, decryptVault } from './vault.js';
+import { extractBundle, isDriveFull, readBundleEntries } from './archive.js';
 import { devDestination, installVscodeExtensions, isMergedDevFile, mergeLines } from './devsetup.js';
 import { throttle, type ProgressFn } from './progress.js';
 
@@ -127,33 +126,20 @@ export async function unpack(
     await fsp.writeFile(path.join(dir, UNPACK_OWNER), JSON.stringify({ pid: process.pid, host: os.hostname(), startedAt: new Date().toISOString() }));
     const bytesTotal = (await fsp.stat(bundle)).size;
     let bytesDone = 0;
-    let entries = 0;
     progress({ phase: 'unpack', done: 0, total: bytesTotal, bytesDone, bytesTotal });
-    const counter = new Transform({
-      transform(chunk: Buffer, _enc, cb) {
-        bytesDone += chunk.length;
+    await extractBundle(bundle, dir, {
+      signal: opts.signal,
+      onBytes: (n) => {
+        bytesDone += n;
         progress({ phase: 'unpack', done: bytesDone, total: bytesTotal, bytesDone, bytesTotal });
-        cb(null, chunk);
       },
+      // Names Windows can't create are left out here (and reported by planImport), not mangled.
+      keep: (p) => !(onWindows && windowsNameProblem(p)),
+    }).catch((e: unknown) => {
+      // The space check before unpacking only knows the compressed size.
+      if (isDriveFull(e)) throw new Error(`Not enough free disk space to unpack the bundle in ${parent}. Free up space and try again. Nothing was changed.`, { cause: e });
+      throw e;
     });
-    await pipeline(
-      fs.createReadStream(bundle),
-      counter,
-      // Bundles can hold highly compressible files (empty DB pages), so lift tar's bomb guard.
-      tar.x({
-        cwd: dir,
-        strict: true,
-        maxDecompressionRatio: 1e9,
-        onReadEntry: () => void entries++,
-        // Names Windows can't create are left out here (and reported by planImport), not mangled.
-        // Only plain files and folders: no links, devices or other entry types from a crafted bundle.
-        filter: (p, e) => {
-          const t = (e as tar.ReadEntry).type;
-          return (t === 'File' || t === 'OldFile' || t === 'ContiguousFile' || t === 'Directory') && !(onWindows && windowsNameProblem(p));
-        },
-      }),
-      ...(opts.signal ? [{ signal: opts.signal }] : []),
-    );
     let manifest: Manifest;
     try {
       manifest = JSON.parse(await fsp.readFile(path.join(dir, 'manifest.json'), 'utf8')) as Manifest;
@@ -342,7 +328,8 @@ export async function importBundle(bundle: string | BundleSource, loc: Locations
           if (!isSafeBundlePath(bp)) continue;
           const at = path.join(dir, ...bp.split('/'));
           await fsp.mkdir(path.dirname(at), { recursive: true });
-          await fsp.writeFile(at, Buffer.from(b64, 'base64'));
+          // Keys and sign-ins: for this account only, here and where they end up.
+          await writeFile(at, Buffer.from(b64, 'base64'), 0o600);
           fromVault.push(bp);
         }
         vaultLogins = manifest.vault.logins;
@@ -464,7 +451,7 @@ export async function importBundle(bundle: string | BundleSource, loc: Locations
           existing = {};
         }
       }
-      await writeFile(loc.claudeJson, JSON.stringify(mergeClaudeJson(existing, rewritten, { takeLogin: vaultLogins }), null, 2));
+      await writeFile(loc.claudeJson, JSON.stringify(mergeClaudeJson(existing, rewritten, { takeLogin: vaultLogins }), null, 2), 0o600);
       filesWritten++;
     }
 
@@ -756,7 +743,7 @@ async function mergeInto(src: string, dest: string, rw: PathRewriter, kind: Merg
     try {
       const merged = mergeJsonlText(await fsp.readFile(dest, 'utf8'), await fsp.readFile(incoming, 'utf8'));
       const tmp = `${dest}.agent-move-tmp`;
-      await writeFile(tmp, merged);
+      await writeFile(tmp, merged, await modeOf(dest));
       await renameOver(tmp, dest);
     } finally {
       if (incoming !== src) await fsp.rm(incoming, { force: true }).catch(() => {});
@@ -784,6 +771,8 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
   const name = path.basename(src);
   const place = consume ? moveFile : copyFile;
   const ext = path.extname(src).toLowerCase();
+  // A rewritten file keeps the permissions it had, like one that is moved into place.
+  const mode = await modeOf(src);
   if (isSqliteFile(name)) {
     // A leftover -wal from this machine would be replayed over the imported database.
     // (They are in the backup with the rest of the folder.)
@@ -817,11 +806,10 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
         }
       }
       // Keep the original layout: compact files stay compact (pretty-printing doubled Codex's state file).
-      const indent = /^﻿?[\[{]\s*\n(\s+)/.exec(text)?.[1]?.length ?? 0;
-      const out = JSON.stringify(r) === JSON.stringify(v) ? text : JSON.stringify(r, null, indent) + (text.endsWith('\n') ? '\n' : '');
-      return writeFile(dest, out);
+      const out = JSON.stringify(r) === JSON.stringify(v) ? text : JSON.stringify(r, null, indentOf(text) ?? 0) + (text.endsWith('\n') ? '\n' : '');
+      return writeFile(dest, out, mode);
     } catch {
-      return place(src, dest);
+      return writeJsonc(text, src, dest, rw, mode, place);
     }
   }
   if (ext === '.toml') {
@@ -836,7 +824,7 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
         return 'paths were not updated because the rewritten file would not be valid TOML';
       }
     }
-    return writeFile(dest, out);
+    return writeFile(dest, out, mode);
   }
   if (name === '.git' || name === 'gitdir' || name === 'commondir') {
     // Git worktree pointers: "gitdir: /abs/path" or a bare path.
@@ -850,7 +838,21 @@ async function writeTransformedInner(src: string, dest: string, rw: PathRewriter
         return rw.rewrite(t[1]!) + t[2];
       })
       .join('\n');
-    return writeFile(dest, out);
+    return writeFile(dest, out, mode);
+  }
+  return place(src, dest);
+}
+
+/** JSON with comments or trailing commas (VS Code settings): paths are rewritten in the text itself. */
+async function writeJsonc(text: string, src: string, dest: string, rw: PathRewriter, mode: number, place: (src: string, dest: string) => Promise<void>): Promise<void> {
+  const out = rw.isEmpty ? text : rw.rewriteJsoncText(text);
+  if (out !== text) {
+    try {
+      parseJsonc(out);
+      return await writeFile(dest, out, mode);
+    } catch (e) {
+      if (!(e instanceof SyntaxError)) throw e;
+    }
   }
   return place(src, dest);
 }
@@ -865,17 +867,17 @@ async function writeDevFile(src: string, dest: string, item: string, rel: string
   let w: string | void = undefined;
   if (/\.json$/i.test(rel)) w = await writeTransformedInner(src, dest, rw, false);
   else if (buf.includes(0) || (item === 'ssh' && /PRIVATE KEY-----|PuTTY-User-Key-File/.test(buf.toString('latin1')))) {
-    await fsp.mkdir(path.dirname(dest), { recursive: true });
-    await fsp.writeFile(dest, buf);
+    // A key is often read-only (0400), here too when it was moved before.
+    await writeFile(dest, buf, item === 'ssh' ? 0o600 : await modeOf(src));
   } else {
     let text = buf.toString('utf8');
     if (!rw.isEmpty) text = text.split('\n').map((l) => rw.rewriteEmbedded(l)).join('\n');
     if (isMergedDevFile(item, rel) && (await exists(dest))) text = mergeLines(await fsp.readFile(dest, 'utf8'), text);
-    await writeFile(dest, text);
+    await writeFile(dest, text, await modeOf(src));
   }
   if (item === 'ssh' && process.platform !== 'win32') {
     await fsp.chmod(path.dirname(dest), 0o700).catch(() => {});
-    await fsp.chmod(dest, rel.endsWith('.pub') ? 0o644 : 0o600).catch(() => {});
+    await setMode(dest, rel.endsWith('.pub') ? 0o644 : 0o600).catch(() => {});
   }
   return w;
 }
@@ -961,22 +963,9 @@ function fileSource(bundle: string): BundleSource {
 
 /** Read just the manifest from a bundle (it may be the first or the last entry). */
 export async function readManifest(bundle: string, signal?: AbortSignal): Promise<Manifest> {
-  let text: string | null = null;
-  await pipeline(
-    fs.createReadStream(bundle),
-    tar.t({
-      maxDecompressionRatio: 1e9,
-      onReadEntry: (e) => {
-        if (e.path !== 'manifest.json') return e.resume();
-        const chunks: Buffer[] = [];
-        e.on('data', (c: Buffer) => chunks.push(c));
-        e.on('end', () => (text = Buffer.concat(chunks).toString('utf8')));
-      },
-    }),
-    ...(signal ? [{ signal }] : []),
-  );
-  if (text === null) throw new Error('Not an agent-move bundle (manifest.json missing).');
-  const manifest = JSON.parse(text) as Manifest;
+  const text = (await readBundleEntries(bundle, ['manifest.json'], signal, true)).get('manifest.json');
+  if (!text) throw new Error('Not an agent-move bundle (manifest.json missing).');
+  const manifest = JSON.parse(text.toString('utf8')) as Manifest;
   if (manifest.tool !== 'agent-move') throw new Error('Not an agent-move bundle (manifest.json missing or wrong).');
   if (manifest.format > FORMAT_VERSION)
     throw new Error(`Bundle format ${manifest.format} is newer than this agent-move supports. Update agent-move.`);
@@ -1059,43 +1048,12 @@ function isSafeBundlePath(bp: string): boolean {
   return /^(claude|codex|home|dev)$/.test(parts[0]!) && parts.length > 1 && isSafeRelPath(bp);
 }
 
-/** Read named entries (small files) from a bundle without unpacking it; stops once all are found. */
-async function readEntries(bundle: string, names: string[], signal?: AbortSignal): Promise<Map<string, Buffer>> {
-  const out = new Map<string, Buffer>();
-  const stop = new AbortController();
-  const onAbort = () => stop.abort(signal!.reason);
-  signal?.addEventListener('abort', onAbort, { once: true });
-  try {
-    await pipeline(
-      fs.createReadStream(bundle),
-      tar.t({
-        maxDecompressionRatio: 1e9,
-        onReadEntry: (e) => {
-          if (!names.includes(e.path)) return e.resume();
-          const chunks: Buffer[] = [];
-          e.on('data', (c: Buffer) => chunks.push(c));
-          e.on('end', () => {
-            out.set(e.path, Buffer.concat(chunks));
-            if (out.size === names.length) stop.abort();
-          });
-        },
-      }),
-      { signal: stop.signal },
-    );
-  } catch (e) {
-    if (!(stop.signal.aborted && out.size === names.length)) throw signal?.aborted ? signal.reason : e;
-  } finally {
-    signal?.removeEventListener('abort', onAbort);
-  }
-  return out;
-}
-
 /**
  * Check a vault password without importing anything. Quick for bundles made by this version,
  * which store the vault first. Rejects with VaultPasswordError when it is wrong.
  */
 export async function checkVaultPassword(bundle: string, password: string, signal?: AbortSignal): Promise<void> {
-  const enc = (await readEntries(bundle, [VAULT_FILE], signal)).get(VAULT_FILE);
+  const enc = (await readBundleEntries(bundle, [VAULT_FILE], signal)).get(VAULT_FILE);
   if (!enc) throw new Error('This bundle has no vault: it was exported without a vault password.');
   await decryptVault(enc, password);
 }
@@ -1122,7 +1080,7 @@ export async function importVault(
   loc: Locations,
   opts: { password: string; maps?: Mapping[]; log?: (msg: string) => void; signal?: AbortSignal },
 ): Promise<VaultImportResult> {
-  const entries = await readEntries(bundle, ['manifest.json', VAULT_FILE], opts.signal);
+  const entries = await readBundleEntries(bundle, ['manifest.json', VAULT_FILE], opts.signal);
   const mText = entries.get('manifest.json');
   if (!mText) throw new Error('Not an agent-move bundle (manifest.json missing).');
   const manifest = JSON.parse(mText.toString('utf8')) as Manifest;
@@ -1178,15 +1136,14 @@ export async function importVault(
         const incoming = rw.rewriteJson(JSON.parse(content.toString('utf8')), true) as Record<string, unknown>;
         let existing: Record<string, unknown> = {};
         try {
-          existing = JSON.parse(await fsp.readFile(dest, 'utf8')) as Record<string, unknown>;
+          existing = parseJsonLenient(await fsp.readFile(dest, 'utf8')) as Record<string, unknown>;
         } catch {
           /* none yet */
         }
-        await writeFile(dest, JSON.stringify(mergeClaudeJson(existing, incoming, { takeLogin: manifest.vault.logins }), null, 2));
+        await writeFile(dest, JSON.stringify(mergeClaudeJson(existing, incoming, { takeLogin: manifest.vault.logins }), null, 2), 0o600);
       } else {
         const tmp = path.join(work, ...parts);
-        await fsp.mkdir(path.dirname(tmp), { recursive: true });
-        await fsp.writeFile(tmp, content);
+        await writeFile(tmp, content, 0o600);
         const w = parts[0] === 'dev' ? await writeDevFile(tmp, dest, parts[1]!, parts.slice(2).join('/'), rw) : await writeTransformed(tmp, dest, rw);
         if (w) result.warnings.push(`${dest}: ${w}`);
       }

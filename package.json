@@ -10,7 +10,7 @@
     "./package.json": "./package.json"
   },
   "bin": {
-    "agent-move": "dist/src/cli.js"
+    "agent-move": "dist/src/bin.js"
   },
   "files": [
     "dist/src",
@@ -21,11 +21,11 @@
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/rewrite.test.js dist/test/roundtrip.test.js dist/test/library.test.js dist/test/engine.test.js dist/test/lessons.test.js dist/test/realworld.test.js dist/test/review.test.js dist/test/links.test.js dist/test/vault.test.js dist/test/devsetup.test.js dist/test/hardening.test.js dist/test/fable.test.js dist/test/snapshot.test.js dist/test/ui.test.js dist/test/readonly.test.js dist/test/merge.test.js",
+    "test": "npm run build && node --test dist/test/rewrite.test.js dist/test/roundtrip.test.js dist/test/library.test.js dist/test/engine.test.js dist/test/lessons.test.js dist/test/realworld.test.js dist/test/review.test.js dist/test/links.test.js dist/test/vault.test.js dist/test/devsetup.test.js dist/test/hardening.test.js dist/test/fable.test.js dist/test/snapshot.test.js dist/test/ui.test.js dist/test/readonly.test.js dist/test/merge.test.js dist/test/audit.test.js",
     "prepare": "npm run build"
   },
   "engines": {
-    "node": ">=18.17"
+    "node": ">=22"
   },
   "keywords": [
     "claude-code",
@@ -36,7 +36,7 @@
   ],
   "dependencies": {
     "smol-toml": "1.9.1",
-    "tar": "^7.5.24"
+    "tar": "^8.1.12"
   },
   "devDependencies": {
     "@types/node": "^22.15.30",

@@ -29,21 +29,39 @@ function normalizeForCompare(p: string, style: PathStyle): string {
   return style === 'win32' ? p.replace(/\//g, '\\').toLowerCase() : p;
 }
 
+interface Rule {
+  from: string;
+  to: string;
+  style: PathStyle;
+  norm: string;
+}
+
+/** Whether every path under `inner` is also under `outer`. */
+function covers(outer: Rule, inner: Rule): boolean {
+  if (outer.style !== inner.style) return false;
+  if (outer.norm === inner.norm) return true;
+  const sep = outer.style === 'win32' ? '\\' : '/';
+  return inner.norm.startsWith(outer.norm.endsWith(sep) ? outer.norm : outer.norm + sep);
+}
+
 export class PathRewriter {
-  private readonly mappings: { from: string; to: string; style: PathStyle; norm: string }[];
+  private readonly mappings: Rule[];
 
   constructor(
     mappings: Mapping[],
     private readonly targetStyle: PathStyle = currentStyle(),
   ) {
-    this.mappings = mappings
+    const all = mappings
       .filter((m) => m.from && m.to)
       .map((m) => {
         const from = stripTrailingSep(m.from);
         const style = detectStyle(from) ?? 'posix';
         return { from, to: stripTrailingSep(m.to), style, norm: normalizeForCompare(from, style) };
-      })
-      .filter((m) => m.from !== m.to || m.style !== targetStyle)
+      });
+    const changes = (m: Rule) => m.from !== m.to || m.style !== targetStyle;
+    this.mappings = all
+      // A mapping to the same path only matters when a wider one would move it: "keep this folder".
+      .filter((m) => changes(m) || all.some((o) => changes(o) && covers(o, m)))
       // Longest prefix wins.
       .sort((a, b) => b.from.length - a.from.length);
   }
@@ -71,6 +89,7 @@ export class PathRewriter {
       const fromIsRoot = /[\\/]$/.test(m.from);
       const next = s.charAt(m.from.length);
       if (!fromIsRoot && next !== '' && next !== '/' && !(style === 'win32' && next === '\\')) continue;
+      if (m.from === m.to && style === this.targetStyle) return s;
       let rest = s.slice(m.from.length);
       if (fromIsRoot && rest && !/[\\/]$/.test(m.to)) rest = '/' + rest;
       if (style === 'win32' && this.targetStyle === 'win32') {
@@ -80,10 +99,18 @@ export class PathRewriter {
         if (fwd) return m.to.replace(/\\/g, '/') + rest.replace(/\\/g, '/');
         return m.to + rest.replace(/\//g, '\\');
       }
-      rest = this.targetStyle === 'win32' ? rest.replace(/\//g, '\\') : rest.replace(/\\/g, '/');
-      return m.to + rest;
+      return m.to + this.convertSeparators(rest, style);
     }
     return s;
+  }
+
+  /**
+   * Separators for the target system. Between two POSIX systems nothing changes: a backslash there
+   * is not a separator but an escape ("Application\\ Support" in a shell profile) or part of a name.
+   */
+  private convertSeparators(p: string, style: PathStyle): string {
+    if (this.targetStyle === 'win32') return p.replace(/\//g, '\\');
+    return style === 'win32' ? p.replace(/\\/g, '/') : p;
   }
 
   /** Paths that ended up as the same key after rewriting (e.g. "C:/x" and "c:/x"); their entries were merged. */
@@ -108,6 +135,7 @@ export class PathRewriter {
       });
       if (!m || (m.style === 'posix' && from !== m.from && from + '/' !== m.from)) return whole;
       if (m.from.length > 1 && /[\\/]$/.test(m.from) && !tail) return whole; // a bare "D:" is not a path
+      if (m.from === m.to && m.style === this.targetStyle) return whole;
       // Windows to Windows keeps the separator style the path was written with; this also
       // covers URL-style paths ("/C:/Users/x", "file:local:/C:/…").
       if (m.style === 'win32' && this.targetStyle === 'win32') {
@@ -116,7 +144,7 @@ export class PathRewriter {
         const fwd = !from.includes('\\') && !tail.includes('\\') && (from.includes('/') || tail.includes('/'));
         return fwd ? lead + to.replace(/\\/g, '/') + tail.replace(/\\/g, '/') : lead + to + tail.replace(/\//g, '\\');
       }
-      const t = this.targetStyle === 'win32' ? tail.replace(/\//g, '\\') : tail.replace(/\\/g, '/');
+      const t = this.convertSeparators(tail, m.style);
       const to = m.to.length > 1 ? m.to.replace(/[\\/]$/, '') : m.to;
       // "/C:/x" moving to a POSIX machine becomes "/new/x", not "//new/x".
       if (m.style === 'win32' && lead === '/' && this.targetStyle === 'posix') return to + t;
@@ -143,6 +171,23 @@ export class PathRewriter {
       flags,
     );
     return this._embedded;
+  }
+
+  /**
+   * Rewrite the quoted strings of JSON that has comments or trailing commas (VS Code settings),
+   * leaving the comments and the layout as they are.
+   */
+  rewriteJsoncText(text: string): string {
+    return text.replace(/("(?:[^"\\\n]|\\.)*")|\/\/[^\n]*|\/\*[\s\S]*?\*\//g, (whole, str: string | undefined) => {
+      if (str === undefined) return whole;
+      try {
+        const v = JSON.parse(str) as string;
+        const r = this.rewriteEmbedded(v);
+        return r === v ? whole : JSON.stringify(r);
+      } catch {
+        return whole;
+      }
+    });
   }
 
   /** Recursively rewrite string values and object keys in parsed JSON. */
@@ -217,7 +262,7 @@ function escapeBasic(s: string): string {
     .replace(/[\u0000-\u001f\u007f]/g, (c) => TOML_ESCAPES[c] ?? `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`);
 }
 
-/** Parse "OLD=NEW". The split is on the last '=' that is followed by a path. */
+/** Parse "OLD=NEW". The split is on the first '=' that is followed by a path. */
 export function parseMapping(arg: string): Mapping {
   const idx = arg.search(/=(?=[A-Za-z]:[\\/]|\/|\\\\|~)/);
   if (idx <= 0) throw new Error(`Invalid --map value "${arg}". Use --map OLD_PATH=NEW_PATH`);

@@ -184,9 +184,21 @@ export async function copyTree(src: string, dest: string, onFile?: (bytes: numbe
   }
 }
 
-export async function writeFile(dest: string, data: string): Promise<void> {
+/** Write a file, replacing a read-only one. With `mode`, the file ends up with exactly those permissions. */
+export async function writeFile(dest: string, data: string | Buffer, mode?: number): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  await retryBusy(() => overReadOnly(dest, () => fsp.writeFile(dest, data)));
+  await retryBusy(() => overReadOnly(dest, () => fsp.writeFile(dest, data, mode === undefined ? {} : { mode })));
+  if (mode !== undefined) await setMode(dest, mode);
+}
+
+/** Set permissions, where the system has them (Windows keeps its own access rules). */
+export async function setMode(p: string, mode: number): Promise<void> {
+  if (process.platform !== 'win32') await fsp.chmod(p, mode & 0o777);
+}
+
+/** A file's permission bits. Chats and configs are often readable by their owner only; a rewritten copy must be too. */
+export async function modeOf(p: string): Promise<number> {
+  return (await fsp.stat(p)).mode & 0o777;
 }
 
 /**
@@ -225,8 +237,9 @@ export async function transformJsonl(src: string, dest: string, fn: (v: unknown)
         const last = carry.join('');
         if (last) yield tx(last) + '\n';
       },
-      fs.createWriteStream(tmp, { encoding: 'utf8' }),
+      fs.createWriteStream(tmp, { encoding: 'utf8', mode: 0o600 }),
     );
+    await setMode(tmp, await modeOf(src));
     await renameOver(tmp, dest);
   } catch (e) {
     await fsp.rm(tmp, { force: true }).catch(() => {});
@@ -238,6 +251,8 @@ export async function transformJsonl(src: string, dest: string, fn: (v: unknown)
 export async function findCwdInJsonl(file: string, maxLines = 200): Promise<string | null> {
   const input = fs.createReadStream(file, { encoding: 'utf8' });
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
+  // On some Node versions a read error reaches only the stream, and unhandled it would end the program.
+  input.on('error', () => rl.close());
   let n = 0;
   try {
     for await (const line of rl) {
@@ -252,6 +267,8 @@ export async function findCwdInJsonl(file: string, maxLines = 200): Promise<stri
         /* ignore */
       }
     }
+  } catch {
+    /* unreadable: as if it had none */
   } finally {
     rl.close();
     input.destroy();
@@ -261,6 +278,12 @@ export async function findCwdInJsonl(file: string, maxLines = 200): Promise<stri
 
 export function timestamp(d = new Date()): string {
   return d.toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
+}
+
+/** The date here (not in UTC, which is already tomorrow in the evening in the Americas), as 2026-12-31. */
+export function localDate(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
 export async function sha256File(file: string): Promise<string> {

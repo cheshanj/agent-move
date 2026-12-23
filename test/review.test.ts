@@ -99,7 +99,7 @@ test('a JSONL write error rejects instead of crashing, and leaves no temp file',
 
 test("a leftover -wal on the new computer doesn't replace the imported database", async () => {
   const sqlite = await loadSqlite();
-  if (!sqlite) return; // node:sqlite needs Node 22.5+
+  if (!sqlite) return; // node:sqlite needs Node 22.13+
   const root = await tmp();
   try {
     const make = (file: string, n: number) => {

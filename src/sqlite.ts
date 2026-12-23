@@ -1,7 +1,7 @@
 /**
  * Codex keeps state in SQLite (state_*.sqlite, WAL mode). A plain file copy while
  * Codex runs can be torn, so we snapshot with `VACUUM INTO` through Node's built-in
- * SQLite (Node 22.5+), and rewrite paths stored in its tables on import.
+ * SQLite (Node 22.13+), and rewrite paths stored in its tables on import.
  */
 import fsp from 'node:fs/promises';
 import type { PathRewriter } from './rewrite.js';
@@ -79,7 +79,7 @@ export interface RemapResult {
 /** Rewrite path values stored in a SQLite file, in place, in one transaction. */
 export async function remapDbPaths(file: string, rw: PathRewriter): Promise<RemapResult> {
   const sqlite = await loadSqlite();
-  if (!sqlite) return { ok: false, updated: 0, reason: 'this Node.js has no built-in SQLite (needs 22.5 or later)' };
+  if (!sqlite) return { ok: false, updated: 0, reason: 'this Node.js has no built-in SQLite (needs 22.13 or later)' };
   let db: InstanceType<SqliteModule['DatabaseSync']>;
   try {
     db = new sqlite.DatabaseSync(file);
@@ -103,13 +103,14 @@ export async function remapDbPaths(file: string, rw: PathRewriter): Promise<Rema
       } catch {
         continue; // WITHOUT ROWID table
       }
-      for (const row of rows) {
-        for (const c of cols) {
+      for (const c of cols) {
+        const update = db.prepare(`UPDATE ${ident(name)} SET ${ident(c)} = ? WHERE rowid = ?`);
+        for (const row of rows) {
           const v = row[c];
           if (typeof v !== 'string') continue;
           const r = rw.rewrite(v);
           if (r === v) continue;
-          db.prepare(`UPDATE ${ident(name)} SET ${ident(c)} = ? WHERE rowid = ?`).run(r, row.__rid as number);
+          update.run(r, row.__rid as number);
           updated++;
         }
       }
@@ -155,7 +156,7 @@ const SKIP_TABLE = /^(sqlite_|_sqlx_migrations$|.*migrations?$)/i;
 export async function mergeDb(local: string, incoming: string): Promise<MergeDbResult> {
   const sqlite = await loadSqlite();
   const res: MergeDbResult = { ok: false, added: 0, updated: 0, skippedTables: [] };
-  if (!sqlite) return { ...res, reason: 'this Node.js has no built-in SQLite (needs 22.5 or later)' };
+  if (!sqlite) return { ...res, reason: 'this Node.js has no built-in SQLite (needs 22.13 or later)' };
   let db: InstanceType<SqliteModule['DatabaseSync']>;
   try {
     db = new sqlite.DatabaseSync(local);
