@@ -22,11 +22,11 @@ import { findRunningAgents } from '../processes.js';
 import type { Locations } from '../locations.js';
 import type { ProgressEvent } from '../progress.js';
 import { deleteBackup, listBackups, restoreBackup } from '../restore.js';
-import { sizeOf } from '../fsutil.js';
+import { localDate, sizeOf } from '../fsutil.js';
 import type { Mapping } from '../rewrite.js';
 import { VERSION } from '../version.js';
-import { initRepo, openRepo, RepoBusyError, RepoPasswordError } from '../snapshot/repo.js';
-import { latestSnapshot, listSnapshots, prune, rememberedRepo, rememberRepo, restorePaths, restoreSnapshot, snapshotFiles, takeSnapshot, verify } from '../snapshot/snapshot.js';
+import { changeRepoPassword, initRepo, openRepo, RepoBusyError, RepoPasswordError } from '../snapshot/repo.js';
+import { exportFromSnapshot, latestSnapshot, listSnapshots, prune, rememberedRepo, rememberRepo, restorePaths, restoreSnapshot, snapshotFiles, takeSnapshot, verify } from '../snapshot/snapshot.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 /** Static files live in <package>/ui; this file compiles to <package>/dist/src/ui/server.js. */
@@ -78,7 +78,7 @@ const MIME: Record<string, string> = {
 };
 
 export function defaultBundleName(d = new Date()): string {
-  return `agent-move-${os.hostname().replace(/[^A-Za-z0-9_-]/g, '')}-${d.toISOString().slice(0, 10)}${BUNDLE_EXT}`;
+  return `agent-move-${os.hostname().replace(/[^A-Za-z0-9_-]/g, '')}-${localDate(d)}${BUNDLE_EXT}`;
 }
 
 /** `name.agentmove.tgz`, or `name-2.agentmove.tgz` and so on if that is taken. Never overwrites. */
@@ -203,6 +203,7 @@ const JOB_LABELS: Record<string, string> = {
   prune: 'Cleaning up old snapshots',
   restore: 'Restoring a snapshot',
   files: 'Copying files out of a snapshot',
+  save: 'Saving a snapshot as a move file',
 };
 
 async function readJson(req: http.IncomingMessage): Promise<Record<string, unknown>> {
@@ -225,6 +226,11 @@ async function readJson(req: http.IncomingMessage): Promise<Record<string, unkno
 const str = (v: unknown, name: string): string => {
   if (typeof v !== 'string' || !v.trim()) throw new HttpError(400, `Missing ${name}.`);
   return v.trim();
+};
+/** A password, exactly as typed: spaces at its ends are part of it. */
+const secret = (v: unknown, name = 'password'): string => {
+  if (typeof v !== 'string' || !v) throw new HttpError(400, `Missing ${name}.`);
+  return v;
 };
 const bool = (v: unknown, dflt: boolean) => (typeof v === 'boolean' ? v : dflt);
 
@@ -319,9 +325,17 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     return path.resolve(expandHome(str(b.dir, 'backup folder'), loc.home));
   }
 
+  /**
+   * Opens the backup folder; use the returned `password` from there on. A password is taken as typed,
+   * but folders made by versions up to 0.3.0 were given one without the spaces around it.
+   */
   async function openRepoOr400(dir: string, b: Record<string, unknown>) {
+    const typed = secret(b.password);
     try {
-      return await openRepo(dir, str(b.password, 'password'));
+      return await openRepo(dir, typed).catch((e: unknown) => {
+        if (e instanceof RepoPasswordError && typed.trim() !== typed) return openRepo(dir, typed.trim());
+        throw e;
+      });
     } catch (e) {
       if (e instanceof RepoPasswordError) throw new HttpError(400, "That password doesn't open this backup folder.");
       if (e instanceof RepoBusyError) throw new HttpError(409, e.message);
@@ -380,7 +394,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     // ---- Snapshots (backup folder) ----
     'POST /api/repo/init': async (b) => {
       const dir = repoDir(b);
-      const password = str(b.password, 'password');
+      const password = secret(b.password);
       try {
         checkPassword(password);
         await initRepo(dir, password);
@@ -398,8 +412,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     },
     'POST /api/repo/snapshot': async (b) => {
       const dir = repoDir(b);
-      const password = str(b.password, 'password');
-      await openRepoOr400(dir, b);
+      const { password } = await openRepoOr400(dir, b);
       return {
         job: startJob('snapshot', async (onProgress, signal) => {
           const r = await takeSnapshot(dir, loc, { password, logins: bool(b.logins, true), dev: bool(b.dev, true), onProgress, signal, log });
@@ -409,22 +422,19 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     },
     'POST /api/repo/verify': async (b) => {
       const dir = repoDir(b);
-      const password = str(b.password, 'password');
-      await openRepoOr400(dir, b);
+      const { password } = await openRepoOr400(dir, b);
       return { job: startJob('verify', (onProgress, signal) => verify(dir, { password, full: bool(b.full, true), onProgress, signal })) };
     },
     'POST /api/repo/prune': async (b) => {
       const dir = repoDir(b);
-      const password = str(b.password, 'password');
-      await openRepoOr400(dir, b);
+      const { password } = await openRepoOr400(dir, b);
       return { job: startJob('prune', async (_p, signal) => prune(dir, { password, log, signal })) };
     },
     /** Where a snapshot's projects would go on this computer. Writes nothing. */
     'POST /api/repo/plan': async (b) => {
       const dir = repoDir(b);
-      const password = str(b.password, 'password');
       const id = str(b.id, 'snapshot');
-      await openRepoOr400(dir, b);
+      const { password } = await openRepoOr400(dir, b);
       const r = await restoreSnapshot(dir, id, loc, { password, maps: parseMaps(b.maps), dryRun: true, backup: true, claude: true, codex: true });
       const [free, running] = await Promise.all([freeBytes(loc.home), findRunningAgents()]);
       return { snapshot: r.snapshot, plan: r.plan, freeBytes: free, running };
@@ -434,12 +444,11 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     /** Copy some files of a snapshot into a new folder. Nothing in use is touched. */
     'POST /api/repo/restore-files': async (b) => {
       const dir = repoDir(b);
-      const password = str(b.password, 'password');
       const id = str(b.id, 'snapshot');
       const paths = Array.isArray(b.paths) ? b.paths.filter((p): p is string => typeof p === 'string' && !!p.trim()) : [];
       if (!paths.length) throw new HttpError(400, 'Pick at least one file or folder.');
       const parent = path.resolve(expandHome(str(b.to, 'folder'), loc.home));
-      await openRepoOr400(dir, b);
+      const { password } = await openRepoOr400(dir, b);
       const to = await uniquePath(path.join(parent, `agent-move-restored-${id.slice(0, 8)}`));
       return {
         to,
@@ -456,12 +465,39 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
         }, to),
       };
     },
+    /** Change the backup folder's password. Only its key file changes, not the backups. */
+    'POST /api/repo/password': async (b) => {
+      if (busy) throw busyError();
+      const dir = repoDir(b);
+      const next = secret(b.newPassword, 'new password');
+      const { password } = await openRepoOr400(dir, b);
+      try {
+        await changeRepoPassword(dir, password, next);
+      } catch (e) {
+        throw new HttpError(400, (e as Error).message);
+      }
+      return { ok: true };
+    },
+    /** A snapshot as one move file, like the one "Move from this computer" makes. */
+    'POST /api/repo/save': async (b) => {
+      const dir = repoDir(b);
+      const id = str(b.id, 'snapshot');
+      const parent = path.resolve(expandHome(str(b.to, 'folder'), loc.home));
+      const { password } = await openRepoOr400(dir, b);
+      const out = await uniquePath(path.join(parent, `agent-move-snapshot-${id.slice(0, 8)}${BUNDLE_EXT}`));
+      return {
+        out,
+        job: startJob('save', async (onProgress, signal) => {
+          const r = await exportFromSnapshot(dir, id, out, { password, onProgress, signal });
+          return { out: r.out, bytes: (await fsp.stat(r.out)).size };
+        }, out),
+      };
+    },
     'POST /api/repo/restore': async (b) => {
       const dir = repoDir(b);
-      const password = str(b.password, 'password');
       const id = str(b.id, 'snapshot');
       const maps = parseMaps(b.maps);
-      await openRepoOr400(dir, b);
+      const { password } = await openRepoOr400(dir, b);
       return {
         job: startJob('restore', async (onProgress, signal) => {
           const r = await restoreSnapshot(dir, id, loc, {
@@ -623,14 +659,14 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
     'POST /api/undo': async (b) => {
       if (busy) throw busyError();
       const dir = path.resolve(str(b.dir, 'backup'));
-      const known = (await listBackups(loc)).some((e) => path.resolve(e.dir) === dir);
-      if (!known) throw new HttpError(400, 'That backup is not in ~/.agent-move-backups.');
-      if (!bool(b.allowRunning, false)) {
-        const running = await findRunningAgents({ strict: true });
-        if (running.length) throw new HttpError(409, 'Close Claude Code and Codex before undoing, so none of their files are in use.');
-      }
-      busy = true;
+      busy = true; // before the checks below, which take a moment: a second click must not start a second undo
       try {
+        const known = (await listBackups(loc)).some((e) => path.resolve(e.dir) === dir);
+        if (!known) throw new HttpError(400, 'That backup is not in ~/.agent-move-backups.');
+        if (!bool(b.allowRunning, false)) {
+          const running = await findRunningAgents({ strict: true });
+          if (running.length) throw new HttpError(409, 'Close Claude Code and Codex before undoing, so none of their files are in use.');
+        }
         return await restoreBackup(dir);
       } finally {
         busy = false;
@@ -698,7 +734,12 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
   }
 
   async function serveStatic(res: http.ServerResponse, pathname: string) {
-    const rel = pathname === '/' ? 'index.html' : decodeURIComponent(pathname.slice(1));
+    let rel = 'index.html';
+    try {
+      if (pathname !== '/') rel = decodeURIComponent(pathname.slice(1));
+    } catch {
+      return sendJson(res, 404, { error: 'Not found.' }); // a stray "%"
+    }
     const file = path.resolve(STATIC_DIR, rel);
     if (!file.startsWith(STATIC_DIR + path.sep)) return sendJson(res, 404, { error: 'Not found.' });
     try {
@@ -731,7 +772,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const url = new URL(req.url ?? '/', `http://${host}`);
       if (!url.pathname.startsWith('/api/')) {
         if (req.method !== 'GET') return sendJson(res, 405, { error: 'Method not allowed.' });
-        return serveStatic(res, url.pathname);
+        return await serveStatic(res, url.pathname);
       }
       const given = req.headers['x-agent-move-token'] ?? url.searchParams.get('t');
       if (given !== token) return sendJson(res, 403, { error: 'This page was opened by an older agent-move run. Run agent-move again.' });
@@ -779,6 +820,7 @@ export async function startUi(opts: UiOptions): Promise<UiServer> {
       const body = req.method === 'POST' ? await readJson(req) : {};
       sendJson(res, 200, await handler(body));
     } catch (err) {
+      if (res.headersSent) return void res.end();
       const status = err instanceof HttpError ? err.status : 500;
       sendJson(res, status, { error: err instanceof Error ? err.message : String(err), ...(err instanceof HttpError ? err.extra : {}) });
     }

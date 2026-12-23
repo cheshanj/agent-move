@@ -250,3 +250,13 @@ h2:focus { outline: none }
 @keyframes waiting { from { transform: translateX(0) } to { transform: translateX(233%) } }
 @media (prefers-reduced-motion: reduce) { .bar.waiting i { animation: none } }
 @media (max-width: 760px) { .copyrow { grid-template-columns: 1fr auto } .copyrow .rowbtns { grid-column: 1 / -1 } }
+/* In a narrow window each snapshot's buttons go on their own line, instead of off the side. */
+@media (max-width: 760px) {
+  .snaps table { min-width: 0; display: block }
+  .snaps thead { display: none }
+  .snaps tbody { display: block }
+  .snaps tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 10px 12px; border-top: 1px solid var(--line) }
+  .snaps tr:first-child { border-top: 0 }
+  .snaps td { border: 0; padding: 0 }
+  .snaps td:last-child { flex-basis: 100% }
+}

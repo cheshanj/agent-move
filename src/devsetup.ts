@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { exists, walk } from './fsutil.js';
-import { isPlaceholder, isSecretKey, isStrongSecretKey, looksLikeSecretValue } from './rules.js';
+import { blankTokensInText, isPlaceholder, isSecretKey, isStrongSecretKey, looksLikeSecretValue } from './rules.js';
 
 const run = promisify(execFile);
 
@@ -111,7 +111,9 @@ export async function findDevSetup(home: string, platform: NodeJS.Platform = pro
     const w = await walk(sshDir, (rel, isDir) => {
       const name = rel.split('/').pop()!;
       if (isDir) return /^(sockets?|control|cm|controlmasters?)$/i.test(name);
-      return /\.(sock|old|bak|tmp)$/i.test(name) || /^(agent|cm-|master-|control-)/i.test(name);
+      // Sockets aren't files, so walk leaves them out already. Names alone must not drop a key
+      // someone called "master-prod" or "agent_key".
+      return /\.(sock|old|bak|tmp)$/i.test(name) || /^agent[-_.]?(env|environment|info)?$/i.test(name);
     });
     const files: DevFile[] = [];
     for (const f of w.files) {
@@ -237,19 +239,32 @@ export function mergeLines(existing: string, incoming: string): string {
 /**
  * Blank keys and tokens in a text config file (shell profile, .npmrc, .gitconfig, pip.conf...),
  * line by line: `export NAME=value`, `NAME = value`, `$env:NAME = "value"`, `set -gx NAME value`,
- * `//registry/:_authToken=value`, passwords in URLs and auth headers. Comments are left alone.
+ * `//registry/:_authToken=value`, passwords and tokens in URLs, auth headers, and well-known token
+ * shapes anywhere, comments included. Other comments are left alone.
  */
 export function scrubText(text: string): { text: string; stripped: string[] } {
   const stripped: string[] = [];
   const secretName = (k: string) => {
     const last = k.split(/[:.]/).pop() ?? k;
-    return isSecretKey(last) || isStrongSecretKey(last) || isStrongSecretKey(k);
+    // npm's `_auth` and Yarn's `npmAuthIdent` hold user:password.
+    return isSecretKey(last) || isStrongSecretKey(last) || isStrongSecretKey(k) || /^_auth$|AuthIdent$/i.test(last);
   };
   const keep = (v: string) => !v || isPlaceholder(v) || /^\$\(|^`|^\$\{?\w+\}?$/.test(v);
+  const clean = (raw: string) => {
+    const r = blankTokensInText(raw);
+    if (r.count) stripped.push('token');
+    return r.text;
+  };
   const lines = text.split('\n').map((raw) => {
     const cr = raw.endsWith('\r') ? '\r' : '';
     let line = cr ? raw.slice(0, -1) : raw;
-    if (/^\s*[#;]/.test(line) || /^\s*\/\//.test(line) && !/^\s*\/\/[^\s=]*:/.test(line)) return raw;
+    if (/^\s*[#;]/.test(line) || /^\s*\/\//.test(line) && !/^\s*\/\/[^\s=]*:/.test(line)) return clean(raw);
+    // "https://<token>@host" and "https://<token>:x-oauth-basic@host": the user name is the token.
+    line = line.replace(/([a-z][\w+.-]*:\/\/)([^\s/:@'"]+)(?::[^\s/@'"]*)?@/gi, (whole, scheme: string, user: string) => {
+      if (!looksLikeSecretValue(user)) return whole;
+      stripped.push('URL token');
+      return scheme;
+    });
     // Passwords and tokens inside URLs: scheme://user:secret@host
     line = line.replace(/([a-z][\w+.-]*:\/\/[^\s/:@'"]+):([^\s/@'"]+)@/gi, (whole, pre: string, pw: string) => {
       if (isPlaceholder(pw) || /^\$/.test(pw)) return whole;
@@ -273,7 +288,7 @@ export function scrubText(text: string): { text: string; stripped: string[] } {
         return `${m[1]}${key}${m[3]}${m[4]}${m[4]}${m[6]}${cr}`;
       }
     }
-    return line + cr;
+    return clean(line) + cr;
   });
   return { text: lines.join('\n'), stripped };
 }

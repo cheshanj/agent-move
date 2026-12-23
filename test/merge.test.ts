@@ -74,7 +74,7 @@ test('--replace puts the bundle\'s chats and history in place', async () => {
 
 test("Codex's databases are merged row by row", async () => {
   const sqlite = await loadSqlite();
-  if (!sqlite) return; // node:sqlite needs Node 22.5+
+  if (!sqlite) return; // node:sqlite needs Node 22.13+
   const root = await tmp();
   try {
     const oldHome = path.join(root, 'old');

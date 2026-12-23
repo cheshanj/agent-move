@@ -194,7 +194,7 @@ export async function openRepo(dir: string, password: string): Promise<Repo> {
   const kek = await passwordKey(password, header.kdf);
   let master: Buffer;
   try {
-    const d = crypto.createDecipheriv('aes-256-gcm', kek, Buffer.from(header.key.iv, 'base64'));
+    const d = crypto.createDecipheriv('aes-256-gcm', kek, Buffer.from(header.key.iv, 'base64'), { authTagLength: 16 });
     d.setAAD(Buffer.from('agent-move master key'));
     d.setAuthTag(Buffer.from(header.key.tag, 'base64'));
     master = Buffer.concat([d.update(Buffer.from(header.key.data, 'base64')), d.final()]);

@@ -124,6 +124,11 @@ export function parseJsonLenient(text: string): unknown {
   return JSON.parse(text.charCodeAt(0) === 0xfeff ? text.slice(1) : text);
 }
 
+/** The indentation a JSON file is written with (spaces or a tab), or undefined for a compact one. */
+export function indentOf(text: string): string | undefined {
+  return /^\uFEFF?[\[{]\s*\n([ \t]+)/.exec(text)?.[1];
+}
+
 /**
  * Parse JSON with comments and trailing commas (VS Code style JSONC). Comments are dropped:
  * strings are copied as they are, `//` and block comments and commas before a closing bracket
@@ -188,6 +193,20 @@ const UUID_RE = /^\{?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 
 const IDENTIFIER_KEY_RE =
   /(^|[-_])(id|ids|guid|uuid|name|env|environment|region|tenant|host|domain|version|org|organization|project|workspace|account|model|sha|hash|commit)$|[a-z](Id|Ids|Name|Environment|Region|Tenant|Host|Domain|Version|Org|Project|Workspace|Account|Model|Sha|Hash|Commit)$/i;
+
+/** Token shapes that are recognisable in the middle of any text. */
+const TOKEN_IN_TEXT_RE =
+  /\b(?:sk-(?!ssh-|ecdsa-)(?=[\w-]*\d)[\w-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{16,}|xox[abposr]-[\w-]{10,}|(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])|AIza[\w-]{30,}|npm_[A-Za-z0-9]{30,}|eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]+)/g;
+
+/** Remove well-known token shapes from free text such as comments and commands. */
+export function blankTokensInText(text: string): { text: string; count: number } {
+  let count = 0;
+  const out = text.replace(TOKEN_IN_TEXT_RE, () => {
+    count++;
+    return '';
+  });
+  return { text: out, count };
+}
 
 /** A value that looks like a credential on its own, whatever its key is called. */
 export function looksLikeSecretValue(v: string, key?: string | null): boolean {
@@ -362,6 +381,11 @@ function scrubUrl(v: string): string {
     return v;
   }
   let changed = false;
+  // "https://<token>@host": the token is the user name.
+  if (u.username && looksLikeSecretValue(decodeURIComponent(u.username))) {
+    u.username = '';
+    changed = true;
+  }
   if (u.password && !isPlaceholder(decodeURIComponent(u.password))) {
     u.password = '';
     changed = true;
@@ -381,15 +405,31 @@ export function findSecretLikeKeys(value: unknown, roots: string[] = ['mcpServer
 }
 
 /** Top-level tables in Codex config.toml that can hold credentials. */
-export const CODEX_SECRET_ROOTS = ['mcp_servers', 'model_providers'];
+export const CODEX_SECRET_ROOTS = ['mcp_servers', 'model_providers', 'shell_environment_policy', 'otel'];
 
 /**
- * Blank credentials in Codex config.toml under [mcp_servers.*] and [model_providers.*].
+ * Blank credentials in Codex config.toml under the tables in CODEX_SECRET_ROOTS, and well-known
+ * token shapes in comments (a key that was commented out is still a key).
  * The text is edited in place so comments and layout survive. The result is checked by
  * parsing it: if any secret survived (multi-line strings, unusual layouts), the file is
  * rebuilt from the parsed data instead, which drops its comments.
  */
-export function stripMcpSecretsToml(text: string): { text: string; stripped: string[]; rebuilt?: boolean } {
+export function stripMcpSecretsToml(input: string): { text: string; stripped: string[]; rebuilt?: boolean } {
+  let inComments = 0;
+  const text = input
+    .split('\n')
+    .map((line) => {
+      if (!/^\s*#/.test(line)) return line;
+      const r = blankTokensInText(line);
+      inComments += r.count;
+      return r.text;
+    })
+    .join('\n');
+  const r = stripTomlValues(text);
+  return inComments ? { ...r, stripped: [...r.stripped, '(a key in a comment)'] } : r;
+}
+
+function stripTomlValues(text: string): { text: string; stripped: string[]; rebuilt?: boolean } {
   let parsed: Record<string, unknown>;
   try {
     parsed = parseToml(text) as Record<string, unknown>;

@@ -2,7 +2,28 @@
 
 ## Unreleased
 
+**Needs Node.js 22 or later.** Node.js 18 and 20 no longer get security fixes, and the fixed version of
+the archive library needs 22. On an older version, agent-move now says so and stops.
+
+### Security
+- The archive library (`tar`) had a high-severity advisory: a crafted bundle could write outside the
+  folder it is unpacked into. Updated to version 8, which has no known problems. Bundles and backup
+  folders made by earlier versions still open, and the other way round.
+- Tokens are now also blanked in comments, in the user name of a URL, in npm's `_auth`, in several
+  assignments on one line, and in Codex's `shell_environment_policy` and `otel` settings.
+- A link in `~/.claude` or `~/.codex` to a file that holds secrets was packed readable. It now goes in
+  the vault only.
+- One linked skill in `~/.config` made the whole of `~/.config` travel, other programs' sign-ins
+  included. Only folders that belong to agents, such as `~/.agents`, now travel whole.
+- Chats, settings and sign-ins that only you could read stay that way after an import (macOS and Linux).
+- A vault or backup whose integrity tag was shortened is refused.
+
 ### Added
+- App: **Save as file** makes a move file from a snapshot, and **Change the password** changes a backup
+  folder's password. Both were command-line only.
+- App: **Get files** also lists git, SSH, shell and VS Code files.
+- If files go missing from the backup folder, the next snapshot stores again whatever this computer
+  still has. Before, new snapshots kept pointing at the missing data.
 - App: **Get files** on a snapshot. Browse or search it, pick files or folders, and copy them into
   a new folder without touching the ones in use.
 - App: **Restore** now shows the same check as an import first: where each project lives on this
@@ -20,6 +41,23 @@
 - Copies are instant on drives that support cloning (APFS, Btrfs, ReFS).
 
 ### Fixed
+- Export hung for good when the drive it was saving to filled up. It now stops and says why,
+  with a hint about the 4 GB limit of FAT32 sticks.
+- A project you chose to keep at the same path was moved anyway when it was inside a folder that moved.
+- Between Mac and Linux, paths with escaped spaces (`Application\ Support`) were broken.
+- Paths inside settings files with comments, such as VS Code's, were not rewritten.
+- Unlocking keys replaced a `~/.claude.json` that began with a byte-order mark, losing its settings.
+- Export stopped when a folder in the chat history had a name ending in `.jsonl`.
+- SSH keys with names starting `master-`, `agent_` or `control-` were left out without a word, and a
+  read-only key on the new computer stopped the import.
+- An empty `CLAUDE_CONFIG_DIR` or `CODEX_HOME` made the current folder be used.
+- `repo passwd` kept the old password when `AGENT_MOVE_PASSWORD` was set. The new one comes from
+  `AGENT_MOVE_NEW_PASSWORD`.
+- `-o FOLDER` saves a file with the usual name in that folder, `restore --map` understands `~`, and
+  Ctrl+C works during `prune`.
+- Tab-indented settings files keep their tabs, and file names use the local date.
+- App: a malformed address stopped it, spaces at the ends of a password were dropped, "Undo import" could
+  be started twice, and the snapshot buttons were cut off in a narrow window.
 - When the backup drive failed or filled up during a snapshot, the error was first recorded against
   whichever file was being read. The snapshot now stops with the real reason.
 - App: undoing an import from the start screen took one click; it now asks first.
