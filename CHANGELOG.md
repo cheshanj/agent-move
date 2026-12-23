@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-23)
 
 **Needs Node.js 22 or later.** Node.js 18 and 20 no longer get security fixes, and the fixed version of
 the archive library needs 22. On an older version, agent-move now says so and stops.
