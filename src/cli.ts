@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline/promises';
@@ -13,6 +14,7 @@ import { listBackups, restoreBackup } from './restore.js';
 import { findRunningAgents } from './processes.js';
 import { AgentsRunningError } from './import.js';
 import { selfTest } from './selftest.js';
+import { localDate } from './fsutil.js';
 
 const HELP = `agent-move ${VERSION}
 Move Claude Code and Codex CLI setup to a new computer. Sign-ins and keys travel only
@@ -25,6 +27,7 @@ Usage:
   agent-move inspect FILE
   agent-move import FILE [--map OLD=NEW ...] [--dry-run] [--yes] [--no-backup]
                          [--no-claude] [--no-codex] [--no-dev] [--install-extensions]
+                         [--replace]
   agent-move undo [BACKUP_DIR]
 
   agent-move repo init DIR          Create a backup folder (asks for its password)
@@ -71,6 +74,7 @@ Vault (keys and sign-ins locked with a password):
   --no-logins         Don't put the Claude Code and Codex sign-ins in the vault
   --secret-files      Also put credential files (.npmrc, .env, creds.json...) in the vault
   Set AGENT_MOVE_PASSWORD to give the password without being asked (for scripts).
+  "repo passwd" takes the current one from it and the new one from AGENT_MOVE_NEW_PASSWORD.
 
 Options:
   -o, --out FILE      Bundle path (default: ./agent-move-<host>-<date>.agentmove.tgz)
@@ -82,6 +86,9 @@ Options:
                       settings, VS Code settings and extension list, shell and PowerShell
                       profiles (included by default; private keys travel only in the vault)
   --install-extensions On import: install the VS Code extensions with the "code" command
+  --replace           On import: replace chats, prompt history and Codex's databases with the
+                      bundle's copies. By default they are merged: chats on this computer are
+                      kept, the bundle's are added, and for the same chat the newer one wins
   --map OLD=NEW       Rewrite paths under OLD to NEW (repeatable). The old home folder
                       is always mapped to this computer's home folder.
   --dry-run           Show the plan without writing anything
@@ -96,6 +103,18 @@ Options:
 Bundles contain your conversation history and may contain secrets you pasted
 into chats. Treat the file like a password and delete it after importing.
 `;
+
+/** Where to write a bundle: the given file, or the usual name in the given (or current) folder. */
+async function outFile(given: string | undefined, prefix: string, what = `${os.hostname().replace(/[^A-Za-z0-9_-]/g, '')}-${localDate()}`): Promise<string> {
+  const name = `${prefix}-${what}.agentmove.tgz`;
+  if (!given) return name;
+  const out = expandHome(given);
+  return (await fsp.stat(out).catch(() => null))?.isDirectory() ? path.join(out, name) : out;
+}
+
+/** --map values; the new path may start with "~" or be relative to the current folder. */
+const parseMaps = (args: string[] | undefined): Mapping[] =>
+  (args ?? []).map(parseMapping).map((m) => ({ from: m.from, to: path.resolve(expandHome(m.to)) }));
 
 function expandHome(p: string): string {
   return p === '~' || p.startsWith('~/') || p.startsWith('~\\') ? path.join(os.homedir(), p.slice(1)) : p;
@@ -117,6 +136,7 @@ async function main(argv: string[]): Promise<number> {
       vault: { type: 'boolean', default: false },
       'no-dev': { type: 'boolean', default: false },
       'install-extensions': { type: 'boolean', default: false },
+      replace: { type: 'boolean', default: false },
       'generate-password': { type: 'boolean', default: false },
       'no-logins': { type: 'boolean', default: false },
       repo: { type: 'string' },
@@ -153,7 +173,8 @@ async function main(argv: string[]): Promise<number> {
     return 0;
   }
   const [cmd, sub, subFile] = positionals;
-  let file = sub;
+  // PowerShell passes "~" on as it is.
+  let file = sub && expandHome(sub);
   if (values.help) {
     console.log(HELP);
     return 0;
@@ -191,11 +212,10 @@ async function main(argv: string[]): Promise<number> {
     }
     case 'export': {
       const out =
-        values.out ??
-        `agent-move-${os.hostname().replace(/[^A-Za-z0-9_-]/g, '')}-${new Date().toISOString().slice(0, 10)}.agentmove.tgz`;
+        await outFile(values.out, 'agent-move');
       const vault = values.vault || values['generate-password'] ? await newVaultPassword(values['generate-password']) : null;
       const res = await exportBundle(loc, {
-        out: expandHome(out),
+        out,
         claude: !values['no-claude'],
         codex: !values['no-codex'],
         history: !values['no-history'],
@@ -226,7 +246,7 @@ async function main(argv: string[]): Promise<number> {
         console.log(`  Secrets:     ${m.strippedSecrets.length} API key(s) or token(s) were left out. Re-enter them on the new computer:`);
         for (const p of m.strippedSecrets) console.log(`                 ${p}`);
       }
-      console.log('\nCopy this file to the new computer and run: npx agent-move import <file>');
+      console.log('\nCopy this file to the new computer and run: npx github:cheshanj/agent-move#prod import <file>');
       console.log(
         m.includesHistory
           ? 'It contains your chat history. Keep it private and delete it when done.'
@@ -243,13 +263,14 @@ async function main(argv: string[]): Promise<number> {
     }
     case 'import': {
       if (!file) throw new Error('Usage: agent-move import FILE [--map OLD=NEW]');
-      const maps: Mapping[] = (values.map ?? []).map(parseMapping).map((m) => ({ from: m.from, to: path.resolve(expandHome(m.to)) }));
+      const maps: Mapping[] = parseMaps(values.map);
       const opts = {
         maps,
         claude: !values['no-claude'],
         codex: !values['no-codex'],
         dev: !values['no-dev'],
         installExtensions: values['install-extensions'],
+        replace: !!values.replace,
         backup: !values['no-backup'],
         allowRunning: values.force,
         log,
@@ -263,7 +284,7 @@ async function main(argv: string[]): Promise<number> {
       if (!values.yes) {
         if (!process.stdin.isTTY) throw new Error('Refusing to import without confirmation. Re-run with --yes.');
         const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-        const answer = (await rl.question('\nImport now? Existing files with the same names are replaced. [y/N] ')).trim();
+        const answer = (await rl.question('\nImport now? Settings with the same names are replaced; chats are merged (use --replace to replace them too). [y/N] ')).trim();
         rl.close();
         if (!/^y(es)?$/i.test(answer)) {
           console.log('Cancelled.');
@@ -300,10 +321,10 @@ async function main(argv: string[]): Promise<number> {
     }
     case 'vault': {
       if (sub === 'export') {
-        const out = values.out ?? `agent-move-keys-${os.hostname().replace(/[^A-Za-z0-9_-]/g, '')}-${new Date().toISOString().slice(0, 10)}.agentmove.tgz`;
+        const out = await outFile(values.out, 'agent-move-keys');
         const password = await newVaultPassword(values['generate-password']);
         const res = await exportBundle(loc, {
-          out: expandHome(out),
+          out,
           claude: !values['no-claude'],
           codex: !values['no-codex'],
           history: false,
@@ -314,13 +335,13 @@ async function main(argv: string[]): Promise<number> {
           signal: cancelOnCtrlC(),
         });
         console.log(`\nWrote ${res.out}: ${res.manifest.vault?.files.length ?? 0} file(s) with keys${res.manifest.vault?.logins ? ' and sign-ins' : ''}, locked with your password.`);
-        console.log('On the other computer run: npx agent-move vault import <file>');
+        console.log('On the other computer run: npx github:cheshanj/agent-move#prod vault import <file>');
         return 0;
       }
       if (sub === 'import') {
         if (!subFile) throw new Error('Usage: agent-move vault import FILE');
-        file = subFile;
-        const maps: Mapping[] = (values.map ?? []).map(parseMapping).map((m) => ({ from: m.from, to: path.resolve(expandHome(m.to)) }));
+        file = expandHome(subFile);
+        const maps: Mapping[] = parseMaps(values.map);
         const password = await askVaultPassword(true, true);
         if (!password) throw new Error('A password is needed to open the vault.');
         if (!values.force) {
@@ -358,6 +379,7 @@ async function main(argv: string[]): Promise<number> {
       const res = await restoreBackup(dir);
       console.log(`Restored: ${res.restored.join(', ')}`);
       console.log(`The files that were there are kept in ${res.setAsideDir}`);
+      if (res.leftInUse.length) console.log(`Left as they were because they're in use: ${res.leftInUse.slice(0, 5).join(', ')}${res.leftInUse.length > 5 ? ` and ${res.leftInUse.length - 5} more` : ''}`);
       return 0;
     }
     default:
@@ -387,7 +409,7 @@ async function snapshotCommand(cmd: string | undefined, args: string[], values: 
     return pw;
   };
   const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
-  const maps = () => ((values.map as string[]) ?? []).map(parseMapping);
+  const maps = () => parseMaps(values.map as string[]);
 
   if (cmd === 'repo') {
     if (args[0] === 'init') {
@@ -403,8 +425,9 @@ async function snapshotCommand(cmd: string | undefined, args: string[], values: 
     if (args[0] === 'passwd') {
       const dir = await repoDir();
       const old = await password();
+      // AGENT_MOVE_PASSWORD is the current one here, so it can't be the new one as well.
       console.log('New password:');
-      const pw = await newVaultPassword(!!values['generate-password']);
+      const pw = await newVaultPassword(!!values['generate-password'], 'AGENT_MOVE_NEW_PASSWORD');
       await r.changeRepoPassword(dir, old, pw);
       console.log('Password changed. The backups themselves were not rewritten.');
       return 0;
@@ -442,7 +465,7 @@ async function snapshotCommand(cmd: string | undefined, args: string[], values: 
     const pw = await password();
     const paths = (values.path as string[]) ?? [];
     if (paths.length) {
-      const to = path.resolve(expandHome(str('to') ?? `agent-move-restore-${new Date().toISOString().slice(0, 10)}`));
+      const to = path.resolve(expandHome(str('to') ?? `agent-move-restore-${localDate()}`));
       const res = await s.restorePaths(dir, ref, paths, to, { password: pw, signal: cancelOnCtrlC() });
       console.log(`Copied ${res.written.length} file(s) from snapshot ${res.snapshot} into ${to}. Your current files were not changed.`);
       return 0;
@@ -455,6 +478,7 @@ async function snapshotCommand(cmd: string | undefined, args: string[], values: 
       codex: !values['no-codex'],
       dev: !values['no-dev'],
       installExtensions: !!values['install-extensions'],
+      replace: !!values.replace,
       log: (m: string) => console.error(m),
       password: pw,
     };
@@ -487,7 +511,7 @@ async function snapshotCommand(cmd: string | undefined, args: string[], values: 
     return 0;
   }
   if (cmd === 'export' && str('from-snapshot')) {
-    const out = path.resolve(expandHome(str('out') ?? `agent-move-${str('from-snapshot')}.agentmove.tgz`));
+    const out = path.resolve(await outFile(str('out'), 'agent-move', str('from-snapshot')));
     const res = await s.exportFromSnapshot(await repoDir(), str('from-snapshot'), out, { password: await password(), signal: cancelOnCtrlC() });
     console.log(`Wrote ${res.out} from snapshot ${res.snapshot}. Its vault password is the backup folder's password.`);
     return 0;
@@ -501,7 +525,7 @@ async function snapshotCommand(cmd: string | undefined, args: string[], values: 
       return x;
     };
     const keep = { daily: n('keep-daily', s.DEFAULT_KEEP.daily), weekly: n('keep-weekly', s.DEFAULT_KEEP.weekly), monthly: n('keep-monthly', s.DEFAULT_KEEP.monthly) };
-    const res = await s.prune(await repoDir(), { password: await password(), keep, dryRun: !!values['dry-run'], log: (m) => console.error(m) });
+    const res = await s.prune(await repoDir(), { password: await password(), keep, dryRun: !!values['dry-run'], log: (m) => console.error(m), signal: cancelOnCtrlC() });
     if (values['dry-run']) {
       console.log(`Would remove ${res.forgotten.length} snapshot(s) and keep ${res.kept.length}.`);
       for (const id of res.forgotten) console.log(`  remove ${id}`);
@@ -591,8 +615,8 @@ function cancelOnCtrlC(): AbortSignal {
 }
 
 /** Read a line without echoing it (for passwords). */
-async function askHidden(question: string): Promise<string> {
-  if (!process.stdin.isTTY) throw new Error('No terminal to ask for the vault password. Set AGENT_MOVE_PASSWORD instead.');
+async function askHidden(question: string, envName = 'AGENT_MOVE_PASSWORD'): Promise<string> {
+  if (!process.stdin.isTTY) throw new Error(`No terminal to ask for the password. Set ${envName} instead.`);
   return new Promise((resolve) => {
     process.stdout.write(question);
     const stdin = process.stdin;
@@ -618,27 +642,27 @@ async function askHidden(question: string): Promise<string> {
   });
 }
 
-/** A new vault password: generated, from AGENT_MOVE_PASSWORD, or typed twice. */
-async function newVaultPassword(generate: boolean): Promise<string> {
+/** A new password: generated, from the environment variable, or typed twice. */
+async function newVaultPassword(generate: boolean, envName = 'AGENT_MOVE_PASSWORD'): Promise<string> {
   if (generate) {
     const pw = generatePassword();
-    console.log(`\nVault password: ${pw}\nWrite it down now. It is shown only once and can't be recovered.\n`);
+    console.log(`\nPassword: ${pw}\nWrite it down now. It is shown only once and can't be recovered.\n`);
     return pw;
   }
-  const env = process.env.AGENT_MOVE_PASSWORD;
+  const env = process.env[envName];
   if (env) {
     checkPassword(env);
     return env;
   }
   for (;;) {
-    const a = await askHidden(`Vault password (at least ${MIN_PASSWORD_LENGTH} characters): `);
+    const a = await askHidden(`Password (at least ${MIN_PASSWORD_LENGTH} characters): `, envName);
     try {
       checkPassword(a);
     } catch (e) {
       console.error((e as Error).message);
       continue;
     }
-    if ((await askHidden('Type it again: ')) === a) return a;
+    if ((await askHidden('Type it again: ', envName)) === a) return a;
     console.error("The passwords don't match. Try again.");
   }
 }

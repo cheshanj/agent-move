@@ -84,10 +84,11 @@ export async function decryptVault(buf: Buffer, password: string): Promise<Vault
   // Refuse absurd parameters from a crafted file (they would hang or exhaust memory).
   if (env.N > 1 << 20 || env.r > 16 || env.p > 4) throw new Error('The vault in this bundle has unsupported settings.');
   const key = await deriveKey(password, Buffer.from(env.salt, 'base64'), env);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'));
-  decipher.setAuthTag(Buffer.from(env.tag, 'base64'));
   let text: string;
   try {
+    // Only a full 16-byte tag: Node would otherwise accept a shortened one, which is easier to forge.
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(env.iv, 'base64'), { authTagLength: 16 });
+    decipher.setAuthTag(Buffer.from(env.tag, 'base64'));
     text = Buffer.concat([decipher.update(Buffer.from(env.data, 'base64')), decipher.final()]).toString('utf8');
   } catch {
     throw new VaultPasswordError();

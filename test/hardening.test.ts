@@ -19,7 +19,7 @@ const tmp = () => fs.mkdtemp(path.join(os.tmpdir(), 'am-hard-'));
 
 async function bundleText(bundle: string): Promise<string> {
   const parts: string[] = [];
-  await tar.t({ file: bundle, onReadEntry: (e) => { e.on('data', (c: Buffer) => parts.push(c.toString('latin1'))); } });
+  await tar.t({ file: bundle, onReadEntry: async (e) => void parts.push(Buffer.from(await e.bytes()).toString('latin1')) });
   return parts.join('');
 }
 

@@ -170,6 +170,48 @@ test('local app: backup folder create, open, snapshot, restore and check over HT
     assert.equal(await fs.readFile(rules, 'utf8'), 'first rules');
     assert.ok(restored.data.backupDir);
 
+    // The start screen knows when the last snapshot was, without the password.
+    const st = await (await fetch(base + '/api/state', { headers: { 'x-agent-move-token': a.token } })).json();
+    assert.equal(st.lastSnapshot.count, 1);
+    assert.ok(Math.abs(Date.parse(st.lastSnapshot.lastAt) - Date.now()) < 60_000);
+
+    // A look before restoring: the plan, and nothing written.
+    const id = done1.data.id;
+    await fs.writeFile(rules, 'changed again');
+    const plan = await (await post('/api/repo/plan', { dir: repoDir, password, id })).json();
+    assert.equal(plan.snapshot.id, id);
+    assert.ok(plan.plan.targets.claudeDir && plan.plan.estimate.writeBytes > 0);
+    assert.equal(await fs.readFile(rules, 'utf8'), 'changed again');
+
+    // Pick a file: it lands in a new folder and the live one stays as it is.
+    const files = await (await post('/api/repo/files', { dir: repoDir, password, id })).json();
+    assert.ok(files.files.some(([p, size]: [string, number]) => p === '.claude/CLAUDE.md' && size === 11));
+    const to = path.join(root, 'picked');
+    for (let i = 0; i < 2; i++) {
+      const c = await (await post('/api/repo/restore-files', { dir: repoDir, password, id, paths: ['.claude/CLAUDE.md'], to })).json();
+      const copied = await waitJob(base, a.token, c.job);
+      assert.equal(copied.type, 'done', JSON.stringify(copied.data));
+      assert.equal(copied.data.count, 1);
+      assert.equal(await fs.readFile(path.join(c.to, '.claude', 'CLAUDE.md'), 'utf8'), 'first rules');
+    }
+    assert.equal((await fs.readdir(to)).length, 2, 'a second copy gets its own folder');
+    assert.equal(await fs.readFile(rules, 'utf8'), 'changed again');
+    const none = await (await post('/api/repo/restore-files', { dir: repoDir, password, id, paths: ['nope'], to })).json();
+    assert.equal((await waitJob(base, a.token, none.job)).type, 'failed');
+    assert.equal((await fs.readdir(to)).length, 2, 'a copy that failed leaves no folder behind');
+    assert.equal((await post('/api/repo/restore-files', { dir: repoDir, password, id, paths: [], to })).status, 400);
+
+    // The copy the restore made: listed with its size, and deleted only when it is one of ours.
+    const get = async () => (await (await fetch(base + '/api/backups', { headers: { 'x-agent-move-token': a.token } })).json()).backups;
+    const copies = await get();
+    assert.equal(copies.length, 1);
+    assert.ok(copies[0].bytes > 0);
+    assert.equal((await post('/api/backups/delete', { dir: home })).status, 400);
+    assert.equal((await post('/api/backups/delete', { dir: path.dirname(copies[0].dir) })).status, 400);
+    assert.equal(await fs.readFile(rules, 'utf8'), 'changed again');
+    assert.equal((await post('/api/backups/delete', { dir: copies[0].dir })).status, 200);
+    assert.deepEqual(await get(), []);
+
     const v = await (await post('/api/repo/verify', { dir: repoDir, password, full: true })).json();
     assert.equal((await waitJob(base, a.token, v.job)).type, 'done');
     const pr = await (await post('/api/repo/prune', { dir: repoDir, password })).json();

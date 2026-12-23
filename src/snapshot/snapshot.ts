@@ -20,7 +20,9 @@ import { currentStyle } from '../rewrite.js';
 import { decryptVault, encryptVault, VAULT_FILE } from '../vault.js';
 import { VERSION } from '../version.js';
 import { Chunker } from './chunker.js';
-import { openRepo, writeAtomic, type LoadedIndex, type PieceLocation, type Repo } from './repo.js';
+import { mapLimit } from '../fsutil.js';
+import { dropPart, manifestEntry, packEntries, startPart, storageError } from '../archive.js';
+import { openRepo, REPO_HEADER, writeAtomic, type LoadedIndex, type PieceLocation, type PieceReader, type Repo } from './repo.js';
 
 export interface SnapshotEntry {
   /** Bundle path, e.g. "claude/config/settings.json". */
@@ -129,21 +131,46 @@ export async function readSnapshot(repo: Repo, id: string): Promise<SnapshotDoc>
 
 /** All snapshots, oldest first. Unreadable ones are reported, not fatal. */
 export async function loadSnapshots(repo: Repo): Promise<{ docs: SnapshotDoc[]; unreadable: string[] }> {
-  const docs: SnapshotDoc[] = [];
-  const unreadable: string[] = [];
-  for (const id of await snapshotIds(repo)) {
-    try {
-      docs.push(await readSnapshot(repo, id));
-    } catch {
-      unreadable.push(id);
-    }
-  }
-  return { docs, unreadable };
+  const ids = await snapshotIds(repo);
+  const read = await mapLimit(ids, 4, (id) => readSnapshot(repo, id).catch(() => null));
+  return { docs: read.filter((d): d is SnapshotDoc => !!d), unreadable: ids.filter((_, i) => !read[i]) };
 }
 
+/**
+ * Summaries already read in this run. Each snapshot holds its whole file list, so reading them all
+ * again after every action in the app is slow, and a snapshot file never changes once written.
+ */
+const summaries = new Map<string, SnapshotSummary>();
+
 export async function listSnapshots(repo: Repo): Promise<SnapshotSummary[]> {
-  const { docs } = await loadSnapshots(repo);
-  return docs.map((d) => ({ id: d.id, createdAt: d.createdAt, host: d.host, hostId: d.hostId, stats: d.stats }));
+  const out = await mapLimit(await snapshotIds(repo), 4, async (id) => {
+    const st = await fsp.stat(path.join(repo.dir, 'snapshots', `${id}.snap`)).catch(() => null);
+    const key = `${repo.header.repoId}/${id}/${st?.size}/${st?.mtimeMs}`;
+    const known = summaries.get(key);
+    if (known) return known;
+    const d = await readSnapshot(repo, id).catch(() => null);
+    if (!d) return null;
+    const s: SnapshotSummary = { id: d.id, createdAt: d.createdAt, host: d.host, hostId: d.hostId, stats: d.stats };
+    summaries.set(key, s);
+    return s;
+  });
+  return out.filter((s): s is SnapshotSummary => !!s);
+}
+
+/**
+ * When the newest snapshot in a backup folder was taken, and how many there are. Needs no
+ * password (the time is in the file name). Null when the folder isn't there, e.g. a USB drive
+ * that isn't plugged in.
+ */
+export async function latestSnapshot(dir: string): Promise<{ count: number; lastAt: string | null } | null> {
+  try {
+    await fsp.access(path.join(dir, REPO_HEADER));
+    const ids = (await fsp.readdir(path.join(dir, 'snapshots'))).filter((n) => n.endsWith('.snap') && SNAP_ID.test(n.slice(0, -5))).sort();
+    const m = /^(\d{4})(\d\d)(\d\d)-(\d\d)(\d\d)(\d\d)(\d{3})/.exec(ids[ids.length - 1] ?? '');
+    return { count: ids.length, lastAt: m ? `${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}.${m[7]}Z` : null };
+  } catch {
+    return null;
+  }
 }
 
 /** "latest", a full id, or a unique start of one. */
@@ -159,6 +186,8 @@ export async function resolveSnapshotId(repo: Repo, ref: string | undefined): Pr
 
 // ---------- taking a snapshot ----------
 
+const MAX_SEALING = 8;
+
 class SnapshotWriter implements BundleSink {
   readonly entries: SnapshotEntry[] = [];
   readonly stats: SnapshotStats = { files: 0, bytes: 0, unchangedFiles: 0, newPieces: 0, newBytes: 0 };
@@ -170,6 +199,13 @@ class SnapshotWriter implements BundleSink {
   private readonly added = new Set<string>();
   private readonly writtenPacks: string[] = [];
   private indexWritten = false;
+  /** Pieces being compressed and encrypted, a few at a time so more than one core is used. */
+  private readonly sealing = new Set<Promise<void>>();
+  /** Pack writes, one after the other. */
+  private writing: Promise<void> = Promise.resolve();
+  private packsWaiting = 0;
+  /** Set when a piece or pack couldn't be stored (backup drive full or gone): the snapshot can't go on. */
+  private failure: { error: unknown } | null = null;
   doc: SnapshotDoc | null = null;
 
   constructor(
@@ -178,6 +214,40 @@ class SnapshotWriter implements BundleSink {
     private readonly prev: Map<string, SnapshotEntry>,
     private readonly meta: { id: string; host: string; hostId: string },
   ) {}
+
+  private check(): void {
+    if (this.failure) throw this.failure.error;
+  }
+
+  /** Compress, encrypt and pack a piece in the background; waits only while too many are under way. */
+  private async store(id: string, piece: Buffer): Promise<void> {
+    this.added.add(id);
+    const job: Promise<void> = this.repo
+      .sealPiece(id, piece)
+      .then((blob) => {
+        this.packList.push([id, this.packLen, blob.length]);
+        this.pack.push(blob);
+        this.packLen += blob.length;
+        this.stats.newPieces++;
+        this.stats.newBytes += blob.length;
+        if (this.packLen >= this.repo.packSize) this.queuePack();
+      })
+      .catch((error: unknown) => {
+        this.failure ??= { error };
+      })
+      .finally(() => this.sealing.delete(job));
+    this.sealing.add(job);
+    while (this.sealing.size >= MAX_SEALING) await Promise.race(this.sealing);
+    // A backup drive slower than this computer: don't pile up packs in memory.
+    if (this.packsWaiting > 1) await this.writing;
+    this.check();
+  }
+
+  /** Everything handed in so far is packed and written, or failed. */
+  private async settle(): Promise<void> {
+    while (this.sealing.size) await Promise.all(this.sealing);
+    await this.writing;
+  }
 
   private has(id: string): boolean {
     return this.added.has(id) || this.index.pieces.has(id);
@@ -200,14 +270,7 @@ class SnapshotWriter implements BundleSink {
       const id = this.repo.pieceId(piece);
       pieces.push(id);
       if (this.has(id)) return;
-      const blob = await this.repo.sealPiece(id, piece);
-      this.added.add(id);
-      this.packList.push([id, this.packLen, blob.length]);
-      this.pack.push(blob);
-      this.packLen += blob.length;
-      this.stats.newPieces++;
-      this.stats.newBytes += blob.length;
-      if (this.packLen >= this.repo.packSize) await this.flushPack();
+      await this.store(id, piece);
     };
     let error: string | undefined;
     if (size > 0) {
@@ -225,6 +288,7 @@ class SnapshotWriter implements BundleSink {
         if (last) await take(last);
       } catch (e) {
         if (signal?.aborted) throw signal.reason;
+        this.check(); // the backup folder failed, not this file
         error = (e as NodeJS.ErrnoException).code ?? (e as Error).message;
       }
       if (!error && n < size) error = 'file shrank while reading';
@@ -238,19 +302,34 @@ class SnapshotWriter implements BundleSink {
     return { sha256 };
   }
 
-  private async flushPack(): Promise<void> {
+  /** Close the current pack and write it after the ones before it. */
+  private queuePack(): void {
     if (!this.pack.length) return;
     const name = crypto.randomBytes(16).toString('hex');
-    await this.repo.writePack(name, Buffer.concat(this.pack));
-    this.writtenPacks.push(name);
-    this.newIndex[name] = this.packList;
+    const { pack, packList } = this;
     this.pack = [];
     this.packLen = 0;
     this.packList = [];
+    this.packsWaiting++;
+    this.writing = this.writing.then(async () => {
+      try {
+        if (this.failure) return;
+        this.writtenPacks.push(name);
+        await this.repo.writePack(name, Buffer.concat(pack));
+        this.newIndex[name] = packList;
+      } catch (error) {
+        this.failure ??= { error };
+      } finally {
+        this.packsWaiting--;
+      }
+    });
   }
 
   async finish(manifest: Manifest): Promise<void> {
-    await this.flushPack();
+    await this.settle();
+    this.queuePack();
+    await this.settle();
+    this.check();
     // Index before the snapshot: a snapshot never points at pieces the index doesn't know.
     if (Object.keys(this.newIndex).length) await this.repo.writeIndex(this.newIndex);
     this.indexWritten = true;
@@ -269,6 +348,8 @@ class SnapshotWriter implements BundleSink {
 
   async abort(): Promise<void> {
     // Packs nothing points to yet can go now (cleanup would remove them later anyway).
+    this.failure ??= { error: new Error('stopped') }; // packs still waiting are not written
+    await this.settle();
     if (this.indexWritten) return;
     for (const p of this.writtenPacks) await fsp.rm(this.repo.packPath(p), { force: true }).catch(() => {});
   }
@@ -305,6 +386,21 @@ export interface SnapshotResult {
   skipped: string[];
 }
 
+/**
+ * Forget pieces whose pack is gone or cut short, so this snapshot stores them again instead of
+ * pointing at something that can't be restored. Older snapshots with the same pieces are repaired too.
+ */
+async function dropLostPieces(repo: Repo, index: LoadedIndex): Promise<void> {
+  const sizes = new Map((await repo.listPacks()).map((p) => [p.name, p.size]));
+  const there = (at: PieceLocation) => (sizes.get(at.pack) ?? 0) >= at.offset + at.length;
+  for (const [id, at] of index.pieces) {
+    if (there(at)) continue;
+    const copy = index.all.get(id)?.find(there);
+    if (copy) index.pieces.set(id, copy);
+    else index.pieces.delete(id);
+  }
+}
+
 /** Take a snapshot of this computer into the repository at `repoDir`. */
 export async function takeSnapshot(repoDir: string, loc: Locations, opts: SnapshotOptions): Promise<SnapshotResult> {
   const repo = await openRepo(repoDir, opts.password);
@@ -315,6 +411,7 @@ export async function takeSnapshot(repoDir: string, loc: Locations, opts: Snapsh
     const host = os.hostname();
     const hid = await hostId(loc.home);
     const index = await repo.loadIndex();
+    await dropLostPieces(repo, index);
     // The latest snapshot from this computer tells which files are unchanged.
     const prev = new Map<string, SnapshotEntry>();
     const ids = await snapshotIds(repo);
@@ -346,25 +443,46 @@ export async function takeSnapshot(repoDir: string, loc: Locations, opts: Snapsh
 
 // ---------- restoring ----------
 
-async function writeEntry(repo: Repo, index: LoadedIndex, e: SnapshotEntry, dest: string, signal?: AbortSignal): Promise<void> {
+/** Where each piece of a file is, in order. */
+function placesOf(index: LoadedIndex, e: SnapshotEntry): { id: string; at: PieceLocation }[] {
+  return e.pieces.map((id) => {
+    const at = index.pieces.get(id);
+    if (!at) throw new Error(`${e.path}: a piece is missing from the backup folder`);
+    return { id, at };
+  });
+}
+
+/** A file's content, piece by piece, with errors that name the file. */
+async function* contentOf(reader: PieceReader, index: LoadedIndex, e: SnapshotEntry, signal?: AbortSignal): AsyncGenerator<Buffer> {
+  const pieces = reader.readAll(placesOf(index, e));
+  try {
+    for (;;) {
+      signal?.throwIfAborted();
+      let r: IteratorResult<Buffer>;
+      try {
+        r = await pieces.next();
+      } catch (err) {
+        throw new Error(`${e.path}: a piece is damaged (${(err as Error).message})`);
+      }
+      if (r.done) return;
+      yield r.value;
+    }
+  } finally {
+    await pieces.return(undefined);
+  }
+}
+
+async function writeEntry(reader: PieceReader, index: LoadedIndex, e: SnapshotEntry, dest: string, signal?: AbortSignal, onBytes?: (n: number) => void): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
   const fh = await fsp.open(dest, 'wx', 0o600);
   const hash = crypto.createHash('sha256');
   let n = 0;
   try {
-    for (const id of e.pieces) {
-      signal?.throwIfAborted();
-      const at = index.pieces.get(id);
-      if (!at) throw new Error(`${e.path}: a piece is missing from the backup folder`);
-      let data: Buffer;
-      try {
-        data = await repo.readPiece(id, at);
-      } catch (err) {
-        throw new Error(`${e.path}: a piece is damaged (${(err as Error).message})`);
-      }
+    for await (const data of contentOf(reader, index, e, signal)) {
       hash.update(data);
       n += data.length;
-      await fh.write(data);
+      await fh.writeFile(data); // appends, and unlike write() never stops short
+      onBytes?.(data.length);
     }
   } finally {
     await fh.close();
@@ -397,12 +515,18 @@ export function snapshotSource(repo: Repo, doc: SnapshotDoc): BundleSource {
         const bytesTotal = doc.entries.reduce((a, e) => a + e.size, 0);
         let bytesDone = 0;
         progress({ phase: 'unpack', done: 0, total: bytesTotal, bytesDone, bytesTotal });
-        for (const e of doc.entries) {
-          o.signal?.throwIfAborted();
-          if (!isSafeEntryPath(e.path) || (onWindows && windowsNameProblem(e.path))) continue;
-          await writeEntry(repo, ix, e, path.join(dir, ...e.path.split('/')), o.signal);
-          bytesDone += e.size;
-          progress({ phase: 'unpack', done: bytesDone, total: bytesTotal, bytesDone, bytesTotal });
+        const reader = repo.reader();
+        try {
+          await mapLimit(doc.entries, 8, async (e) => {
+            o.signal?.throwIfAborted();
+            if (!isSafeEntryPath(e.path) || (onWindows && windowsNameProblem(e.path))) return;
+            await writeEntry(reader, ix, e, path.join(dir, ...e.path.split('/')), o.signal, (n) => {
+              bytesDone += n;
+              progress({ phase: 'unpack', done: bytesDone, total: bytesTotal, bytesDone, bytesTotal });
+            });
+          });
+        } finally {
+          await reader.close();
         }
         await fsp.writeFile(path.join(dir, 'manifest.json'), JSON.stringify(doc.manifest, null, 2));
         return { dir, manifest: doc.manifest };
@@ -429,6 +553,26 @@ async function readEntry(repo: Repo, index: LoadedIndex, e: SnapshotEntry, signa
   return Buffer.concat(parts);
 }
 
+/**
+ * The files of a snapshot that can be copied out on their own (see restorePaths), as home-relative
+ * paths and sizes. Files that live only in the vault, such as sign-ins, are listed with size null.
+ * `keys` are the ones that come back with keys or sign-ins in them.
+ */
+export async function snapshotFiles(repo: Repo, id: string): Promise<{ createdAt: string; host: string; files: [string, number | null][]; keys: string[] }> {
+  const doc = await readSnapshot(repo, id);
+  const files = new Map<string, number | null>();
+  for (const bp of doc.manifest.vault?.files ?? []) {
+    const hp = homePathOf(bp, doc.manifest);
+    if (hp && isSafeEntryPath(hp)) files.set(hp, null);
+  }
+  const keys = [...files.keys()];
+  for (const e of doc.entries) {
+    const hp = homePathOf(e.path, doc.manifest);
+    if (hp && isSafeEntryPath(hp)) files.set(hp, e.size);
+  }
+  return { createdAt: doc.createdAt, host: doc.host, files: [...files].sort(([a], [b]) => (a < b ? -1 : 1)), keys };
+}
+
 export type RestoreSnapshotOptions = Omit<ImportOptions, 'vaultPassword'> & { password: string };
 
 /**
@@ -448,13 +592,29 @@ export async function restoreSnapshot(repoDir: string, ref: string | undefined, 
   }
 }
 
-/** Where a bundle path lives under a home folder, as people know it ("~/.claude/settings.json"). */
-export function homePathOf(bundlePath: string): string | null {
+/**
+ * Where a bundle path lives under a home folder, as people know it ("~/.claude/settings.json").
+ * Developer setup (git, SSH, shell...) needs the snapshot's manifest, which says where it was.
+ */
+export function homePathOf(bundlePath: string, manifest?: Manifest): string | null {
   const [top, sub, ...rest] = bundlePath.split('/');
   if (top === 'claude' && sub === 'config') return ['.claude', ...rest].join('/');
   if (top === 'claude' && sub === 'claude.json' && !rest.length) return '.claude.json';
   if (top === 'codex' && sub) return ['.codex', sub, ...rest].join('/');
   if (top === 'home' && sub) return [sub, ...rest].join('/');
+  if (top === 'dev' && sub && rest.length) {
+    const item = manifest?.dev?.items.find((i) => i.id === sub);
+    if (!item) return null;
+    const slashes = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '');
+    const home = slashes(manifest!.source.home);
+    const root = slashes(item.root);
+    // Outside the home folder, e.g. PowerShell profiles in Documents on a network share.
+    if (root !== home && !root.startsWith(home + '/')) return [item.label, ...rest].join('/');
+    const at = root.slice(home.length + 1);
+    // Off Windows these are stored under "PowerShell/", which isn't part of their real place.
+    const file = sub === 'powershell' && manifest!.source.style === 'posix' ? rest.slice(1) : rest;
+    return [...(at ? [at] : []), ...file].join('/');
+  }
   return null;
 }
 
@@ -468,7 +628,7 @@ export async function restorePaths(
   ref: string | undefined,
   paths: string[],
   toDir: string,
-  opts: { password: string; signal?: AbortSignal },
+  opts: { password: string; signal?: AbortSignal; onProgress?: ProgressFn },
 ): Promise<{ snapshot: string; written: string[] }> {
   const repo = await openRepo(repoDir, opts.password);
   const release = await repo.lock('shared', 'a restore');
@@ -479,6 +639,9 @@ export async function restorePaths(
     const matches = (hp: string) => want.some((w) => w === '' || hp === w || hp.startsWith(w + '/'));
     const vaultEntry = doc.entries.find((e) => e.path === VAULT_FILE);
     const originals = new Map<string, Buffer>();
+    const progress = throttle(opts.onProgress);
+    const bytesTotal = doc.entries.reduce((a, e) => a + (matches(homePathOf(e.path, doc.manifest) ?? '\0') ? e.size : 0), 0);
+    let bytesDone = 0;
     if (vaultEntry) {
       const v = await decryptVault(await readEntry(repo, index, vaultEntry, opts.signal), repo.vaultPassword);
       for (const [bp, b64] of Object.entries(v.files)) originals.set(bp, Buffer.from(b64, 'base64'));
@@ -493,16 +656,25 @@ export async function restorePaths(
       await makeDirsNoLinks(out, path.dirname(dest));
       if (data) {
         await fsp.writeFile(dest, data, { flag: 'wx', mode: 0o600 });
-      } else await writeEntry(repo, index, e!, dest, opts.signal);
+      } else await writeEntry(reader, index, e!, dest, opts.signal);
       written.push(hp);
     };
-    for (const [bp, data] of originals) {
-      const hp = homePathOf(bp);
-      if (hp && matches(hp)) await put(hp, data);
-    }
-    for (const e of doc.entries) {
-      const hp = homePathOf(e.path);
-      if (hp && matches(hp)) await put(hp, null, e);
+    const reader = repo.reader();
+    try {
+      for (const [bp, data] of originals) {
+        const hp = homePathOf(bp, doc.manifest);
+        if (hp && matches(hp)) await put(hp, data);
+      }
+      for (const e of doc.entries) {
+        const hp = homePathOf(e.path, doc.manifest);
+        if (!hp || !matches(hp)) continue;
+        opts.signal?.throwIfAborted();
+        progress({ phase: 'unpack', done: 0, total: 1, path: hp, bytesDone, bytesTotal });
+        await put(hp, null, e);
+        bytesDone += e.size;
+      }
+    } finally {
+      await reader.close();
     }
     if (!written.length) throw new Error(`Nothing in snapshot ${doc.id} matches ${paths.join(', ')}.`);
     return { snapshot: doc.id, written: written.sort() };
@@ -528,7 +700,7 @@ async function makeDirsNoLinks(root: string, dir: string): Promise<void> {
 }
 
 /** Write a classic bundle file from a snapshot, for handing over or importing elsewhere. */
-export async function exportFromSnapshot(repoDir: string, ref: string | undefined, out: string, opts: { password: string; signal?: AbortSignal }): Promise<{ out: string; snapshot: string }> {
+export async function exportFromSnapshot(repoDir: string, ref: string | undefined, out: string, opts: { password: string; signal?: AbortSignal; onProgress?: ProgressFn }): Promise<{ out: string; snapshot: string }> {
   const repo = await openRepo(repoDir, opts.password);
   const release = await repo.lock('shared', 'an export');
   const outAbs = path.resolve(out);
@@ -536,55 +708,52 @@ export async function exportFromSnapshot(repoDir: string, ref: string | undefine
   try {
     const doc = await readSnapshot(repo, await resolveSnapshotId(repo, ref));
     const index = await repo.loadIndex();
-    await fsp.mkdir(path.dirname(outAbs), { recursive: true });
-    await fsp.writeFile(part, '', { flag: 'wx', mode: 0o600 });
-    const pack = new tar.Pack({ gzip: true, portable: true });
-    const done = pipeline(pack as unknown as NodeJS.ReadableStream, fs.createWriteStream(part, { flags: 'r+' }));
-    done.catch(() => {});
-    try {
-      const mtime = new Date(doc.createdAt);
+    await startPart(part);
+    const reader = repo.reader();
+    const mtime = new Date(doc.createdAt);
+    async function* entries() {
       const manifest: Manifest = JSON.parse(JSON.stringify(doc.manifest)) as Manifest;
+      const progress = throttle(opts.onProgress);
+      const bytesTotal = doc.entries.reduce((a, e) => a + e.size, 0);
+      let bytesDone = 0;
       for (const e of doc.entries) {
         opts.signal?.throwIfAborted();
+        progress({ phase: 'pack', done: bytesDone, total: bytesTotal, path: e.path, bytesDone, bytesTotal });
         if (e.path === VAULT_FILE) {
           // The bundle's vault opens with your password, not the snapshot's internal one.
           const v = await encryptVault(await decryptVault(await readEntry(repo, index, e, opts.signal), repo.vaultPassword), opts.password);
           const f = manifest.files?.find((x) => x.path === VAULT_FILE);
           if (f) Object.assign(f, { size: v.length, sha256: crypto.createHash('sha256').update(v).digest('hex') });
-          const ve = new tar.ReadEntry(new tar.Header({ path: e.path, mode: 0o600, size: v.length, mtime, type: 'File' }));
-          pack.add(ve);
-          ve.end(v);
-          continue;
+          yield new tar.WriteEntry({ path: e.path, mode: 0o600, mtime }, v);
+        } else {
+          yield new tar.WriteEntry({ path: e.path, mode: e.mode || 0o644, size: e.size, mtime }, e.size ? contentOf(reader, index, e, opts.signal) : new Uint8Array(0));
         }
-        const entry = new tar.ReadEntry(new tar.Header({ path: e.path, mode: e.mode || 0o644, size: e.size, mtime, type: 'File' }));
-        pack.add(entry);
-        for (const id of e.pieces) {
-          const at = index.pieces.get(id);
-          if (!at) throw new Error(`${e.path}: a piece is missing from the backup folder`);
-          const data = await repo.readPiece(id, at);
-          if (!entry.write(data)) await new Promise((r) => entry.once('drain', r));
-        }
-        entry.end();
+        bytesDone += e.size;
       }
-      const m = Buffer.from(JSON.stringify(manifest, null, 2));
-      const me = new tar.ReadEntry(new tar.Header({ path: 'manifest.json', mode: 0o644, size: m.length, mtime, type: 'File' }));
-      pack.add(me);
-      me.end(m);
-      pack.end();
-      await done;
+      progress({ phase: 'pack', done: bytesTotal, total: bytesTotal, bytesDone, bytesTotal });
+      yield manifestEntry(manifest, mtime);
+    }
+    try {
+      await pipeline(packEntries(entries()), fs.createWriteStream(part, { flags: 'r+' }));
     } catch (e) {
-      pack.destroy();
-      await done.catch(() => {});
-      throw e;
+      throw storageError(e, path.dirname(outAbs));
+    } finally {
+      await reader.close();
     }
     await fsp.rename(part, outAbs);
     return { out: outAbs, snapshot: doc.id };
   } catch (e) {
-    await fsp.rm(part, { force: true, maxRetries: 10, retryDelay: 50 });
+    await dropPart(part);
     throw e;
   } finally {
     await release();
   }
+}
+
+function pushTo<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+  const list = map.get(key);
+  if (list) list.push(value);
+  else map.set(key, [value]);
 }
 
 // ---------- cleanup ----------
@@ -691,7 +860,7 @@ export async function prune(repoDir: string, opts: PruneOptions): Promise<PruneR
 
     // Per pack: its pieces, and the bytes still in use.
     const packPieces = new Map<string, { id: string; at: PieceLocation }[]>();
-    for (const [id, locs] of index.all) for (const at of locs) packPieces.set(at.pack, [...(packPieces.get(at.pack) ?? []), { id, at }]);
+    for (const [id, locs] of index.all) for (const at of locs) pushTo(packPieces, at.pack, { id, at });
     const deleting = new Set<string>();
     /** A used piece that has a copy outside the packs being removed. */
     const hasOtherCopy = (id: string, pack: string) => (index.all.get(id) ?? []).some((l) => l.pack !== pack && !deleting.has(l.pack) && onDisk.has(l.pack));
@@ -840,7 +1009,7 @@ export async function verify(repoDir: string, opts: { password: string; full?: b
       for (const id of used) {
         if (bad.has(id)) continue;
         const at = index.pieces.get(id)!;
-        byPack.set(at.pack, [...(byPack.get(at.pack) ?? []), { id, at }]);
+        pushTo(byPack, at.pack, { id, at });
       }
       const total = used.size;
       for (const [pack, pieces] of byPack) {
@@ -850,7 +1019,7 @@ export async function verify(repoDir: string, opts: { password: string; full?: b
         } catch {
           missingPacks.add(pack);
         }
-        for (const p of pieces) {
+        await mapLimit(pieces, 8, async (p) => {
           opts.signal?.throwIfAborted();
           checked++;
           progress({ phase: 'unpack', done: checked, total });
@@ -861,12 +1030,12 @@ export async function verify(repoDir: string, opts: { password: string; full?: b
             bad.add(p.id);
             damagedPieces++;
           }
-        }
+        });
       }
     } else checked = used.size;
     const problems: VerifyProblem[] = [];
     for (const d of docs) {
-      const files = d.entries.filter((e) => e.pieces.some((id) => bad.has(id))).map((e) => homePathOf(e.path) ?? e.path);
+      const files = d.entries.filter((e) => e.pieces.some((id) => bad.has(id))).map((e) => homePathOf(e.path, d.manifest) ?? e.path);
       if (files.length) problems.push({ snapshot: d.id, files });
     }
     return {

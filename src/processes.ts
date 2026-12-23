@@ -53,6 +53,9 @@ export async function findRunningAgents(opts: { strict?: boolean } = {}): Promis
   for (const l of lines) {
     if (l.pid === process.pid || /agent-move/i.test(l.command)) continue;
     if (isClaudeDesktopApp(l.command)) continue;
+    // A Windows service the ChatGPT app installs; it runs even with the app closed and can't be
+    // stopped without admin rights. It only holds ~/.codex/.sandbox*, which import doesn't write.
+    if (/codex-windows-sandbox-service/i.test(l.command)) continue;
     for (const [tool, re] of PATTERNS) {
       if (re.test(l.command)) {
         out.push({ tool, pid: l.pid, command: l.command.slice(0, 200) });

@@ -26,6 +26,32 @@ export async function exists(p: string): Promise<boolean> {
   }
 }
 
+/**
+ * Run `fn` over `items`, at most `limit` at a time, keeping the results in order. On the first
+ * failure no new items start, and it rejects only once the running ones have settled, so the
+ * caller can clean up without anything still writing.
+ */
+export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T, i: number) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  let error: unknown;
+  const worker = async () => {
+    while (!failed && next < items.length) {
+      const i = next++;
+      try {
+        out[i] = await fn(items[i]!, i);
+      } catch (e) {
+        if (!failed) error = e;
+        failed = true;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  if (failed) throw error;
+  return out;
+}
+
 /** List regular files under root. `skip(rel, isDir)` prunes files and whole folders. */
 export async function walk(root: string, skip: (rel: string, isDir: boolean) => boolean): Promise<WalkResult> {
   const out: WalkResult = { files: [], skipped: [], symlinks: [], errors: [] };
@@ -58,9 +84,61 @@ export async function walk(root: string, skip: (rel: string, isDir: boolean) => 
   return out;
 }
 
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const BUSY = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
+
+/**
+ * Run a file operation, retrying a few times (about 3 s in all) when Windows reports the file as
+ * busy or locked. Antivirus, the search indexer and apps that just closed often hold a file for a
+ * moment. On other systems these errors are not temporary, so it runs once.
+ */
+export async function retryBusy<T>(fn: () => Promise<T>, tries = process.platform === 'win32' ? 6 : 1): Promise<T> {
+  for (let i = 0; ; i++) {
+    try {
+      return await fn();
+    } catch (e) {
+      if (i >= tries - 1 || !BUSY.has((e as NodeJS.ErrnoException).code ?? '')) throw e;
+      await sleep(100 * 2 ** i);
+    }
+  }
+}
+
+/**
+ * Make a read-only file writable so it can be replaced. Git keeps its object files read-only, and
+ * Windows refuses to overwrite or rename over them (EPERM). Returns whether it changed anything.
+ */
+export async function clearReadOnly(p: string): Promise<boolean> {
+  try {
+    const st = await fsp.lstat(p);
+    if (!st.isFile() || st.mode & 0o200) return false;
+    await fsp.chmod(p, st.mode | 0o200);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Retry once after clearing read-only on `dest` when the first try was refused. */
+async function overReadOnly<T>(dest: string, fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if ((code === 'EPERM' || code === 'EACCES') && (await clearReadOnly(dest))) return fn();
+    throw e;
+  }
+}
+
+/** Copy a file, replacing a read-only file at dest and riding out a briefly locked one. */
 export async function copyFile(src: string, dest: string): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  await fsp.copyFile(src, dest);
+  // Where the drive supports it (APFS, Btrfs, ReFS) this is an instant clone; elsewhere a normal copy.
+  await retryBusy(() => overReadOnly(dest, () => fsp.copyFile(src, dest, fs.constants.COPYFILE_FICLONE)));
+}
+
+/** Rename a file into place, replacing a read-only file at dest and riding out a briefly locked one. */
+export async function renameOver(src: string, dest: string): Promise<void> {
+  await retryBusy(() => overReadOnly(dest, () => fsp.rename(src, dest)));
 }
 
 /**
@@ -68,8 +146,9 @@ export async function copyFile(src: string, dest: string): Promise<void> {
  * to a folder is recreated as a junction on Windows: creating a symbolic link there needs admin
  * rights or Developer Mode, so fs.cp fails with EPERM on a normal account (e.g. when backing up a
  * ~/.claude whose skills are junctions). A file link that can't be recreated is copied as a file.
+ * `onFile` is told the size of each file before it is copied, and may throw to stop.
  */
-export async function copyTree(src: string, dest: string): Promise<void> {
+export async function copyTree(src: string, dest: string, onFile?: (bytes: number, src: string) => void): Promise<void> {
   const st = await fsp.lstat(src);
   if (st.isSymbolicLink()) {
     const target = await fsp.readlink(src);
@@ -92,18 +171,34 @@ export async function copyTree(src: string, dest: string): Promise<void> {
   }
   if (st.isDirectory()) {
     await fsp.mkdir(dest, { recursive: true });
-    for (const name of await fsp.readdir(src)) await copyTree(path.join(src, name), path.join(dest, name));
+    // Files a few at a time, folders one by one, so the number of open files stays small.
+    const entries = await fsp.readdir(src, { withFileTypes: true });
+    const copy = (e: fs.Dirent) => copyTree(path.join(src, e.name), path.join(dest, e.name), onFile);
+    await mapLimit(entries.filter((e) => !e.isDirectory()), 8, copy);
+    for (const e of entries) if (e.isDirectory()) await copy(e);
     return;
   }
   if (st.isFile()) {
-    await fsp.mkdir(path.dirname(dest), { recursive: true });
-    await fsp.copyFile(src, dest);
+    onFile?.(st.size, src);
+    await copyFile(src, dest);
   }
 }
 
-export async function writeFile(dest: string, data: string): Promise<void> {
+/** Write a file, replacing a read-only one. With `mode`, the file ends up with exactly those permissions. */
+export async function writeFile(dest: string, data: string | Buffer, mode?: number): Promise<void> {
   await fsp.mkdir(path.dirname(dest), { recursive: true });
-  await fsp.writeFile(dest, data);
+  await retryBusy(() => overReadOnly(dest, () => fsp.writeFile(dest, data, mode === undefined ? {} : { mode })));
+  if (mode !== undefined) await setMode(dest, mode);
+}
+
+/** Set permissions, where the system has them (Windows keeps its own access rules). */
+export async function setMode(p: string, mode: number): Promise<void> {
+  if (process.platform !== 'win32') await fsp.chmod(p, mode & 0o777);
+}
+
+/** A file's permission bits. Chats and configs are often readable by their owner only; a rewritten copy must be too. */
+export async function modeOf(p: string): Promise<number> {
+  return (await fsp.stat(p)).mode & 0o777;
 }
 
 /**
@@ -142,9 +237,10 @@ export async function transformJsonl(src: string, dest: string, fn: (v: unknown)
         const last = carry.join('');
         if (last) yield tx(last) + '\n';
       },
-      fs.createWriteStream(tmp, { encoding: 'utf8' }),
+      fs.createWriteStream(tmp, { encoding: 'utf8', mode: 0o600 }),
     );
-    await fsp.rename(tmp, dest);
+    await setMode(tmp, await modeOf(src));
+    await renameOver(tmp, dest);
   } catch (e) {
     await fsp.rm(tmp, { force: true }).catch(() => {});
     throw e;
@@ -155,6 +251,8 @@ export async function transformJsonl(src: string, dest: string, fn: (v: unknown)
 export async function findCwdInJsonl(file: string, maxLines = 200): Promise<string | null> {
   const input = fs.createReadStream(file, { encoding: 'utf8' });
   const rl = readline.createInterface({ input, crlfDelay: Infinity });
+  // On some Node versions a read error reaches only the stream, and unhandled it would end the program.
+  input.on('error', () => rl.close());
   let n = 0;
   try {
     for await (const line of rl) {
@@ -169,6 +267,8 @@ export async function findCwdInJsonl(file: string, maxLines = 200): Promise<stri
         /* ignore */
       }
     }
+  } catch {
+    /* unreadable: as if it had none */
   } finally {
     rl.close();
     input.destroy();
@@ -178,6 +278,12 @@ export async function findCwdInJsonl(file: string, maxLines = 200): Promise<stri
 
 export function timestamp(d = new Date()): string {
   return d.toISOString().replace(/[:.]/g, '-').replace('T', '_').slice(0, 19);
+}
+
+/** The date here (not in UTC, which is already tomorrow in the evening in the Americas), as 2026-12-31. */
+export function localDate(d = new Date()): string {
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
 }
 
 export async function sha256File(file: string): Promise<string> {
@@ -203,6 +309,8 @@ export async function sizeOf(p: string): Promise<number> {
   if (st.isFile()) return st.size;
   if (!st.isDirectory()) return 0;
   let total = 0;
-  for (const e of await fsp.readdir(p).catch(() => [] as string[])) total += await sizeOf(path.join(p, e));
+  const entries = await fsp.readdir(p, { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
+  for (const n of await mapLimit(entries.filter((e) => !e.isDirectory()), 16, (e) => sizeOf(path.join(p, e.name)))) total += n;
+  for (const e of entries) if (e.isDirectory()) total += await sizeOf(path.join(p, e.name));
   return total;
 }

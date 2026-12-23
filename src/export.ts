@@ -6,8 +6,7 @@ import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
-import * as tar from 'tar';
-import { copyFile, exists, findCwdInJsonl, sha256File, sizeOf, walk, writeFile, type Entry } from './fsutil.js';
+import { copyFile, exists, findCwdInJsonl, mapLimit, sizeOf, walk, writeFile, type Entry } from './fsutil.js';
 import { snapshotDb } from './sqlite.js';
 import { findRunningAgents } from './processes.js';
 import type { Locations } from './locations.js';
@@ -22,11 +21,10 @@ import {
   encodeClaudeProjectDir,
   isSqliteFile,
   SQLITE_SIDECAR,
-  findSecretLikeKeys,
   findSecretLikeTomlKeys,
   parseJsonLenient,
+  indentOf,
   sanitizeClaudeJson,
-  stripMcpSecretsJson,
   stripSecretsJson,
   parseJsonc,
   stripMcpSecretsToml,
@@ -34,6 +32,7 @@ import {
   isSecretFile,
   CLAUDE_LOGIN_KEYS,
 } from './rules.js';
+import { bundleStream, dropPart, isDriveFull, startPart, storageError } from './archive.js';
 import { VAULT_FILE, checkPassword, encryptVault, type VaultData } from './vault.js';
 import { VERSION } from './version.js';
 import { throttle, type ProgressFn } from './progress.js';
@@ -86,6 +85,9 @@ export interface ExportResult {
 
 const NO_TOP_EXCLUDES = new Set<string>();
 
+/** Home dot-folders that hold only things made for agents, such as ~/.agents, and so can travel whole. */
+const AGENT_FOLDER = /^\.(agents?|skills?|prompts?|ai)([-_.].*)?$/i;
+
 /** Whether `p` is `dir` or inside it (case-insensitive on Windows). */
 function isInside(p: string, dir: string): boolean {
   const norm = (x: string) => (process.platform === 'win32' ? path.resolve(x).toLowerCase() : path.resolve(x));
@@ -114,6 +116,9 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     if (opts.keepSecrets) throw new Error('Choose either a vault or keeping keys in plain text, not both.');
     checkPassword(opts.vault.password);
   }
+  // Found out now rather than after packing for several minutes.
+  if (!opts.sink && (await fsp.stat(opts.out).catch(() => null))?.isDirectory())
+    throw new Error(`${path.resolve(opts.out)} is a folder. Give the file a name inside it, such as ${path.join(opts.out, 'my-setup.agentmove.tgz')}.`);
   /** Bundle path -> original content, for the vault. */
   const vaultFiles = new Map<string, Buffer>();
   const stage = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-move-'));
@@ -129,8 +134,6 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
   const direct = new Map<string, string>();
   let wroteOut = false;
   let sinkStarted = false;
-  let written: Promise<void> | undefined;
-  let pack: tar.Pack | undefined;
   const links: LinkRecord[] = [];
   /** Home-relative folders (or files) to pack under "home/" because links point into them. */
   const homeRoots = new Set<string>();
@@ -178,8 +181,8 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         : { files: [], skipped: [], symlinks: [], errors: [] };
       errors.push(...w.errors.map((e) => ({ path: `~/.claude/${e.rel}`, message: e.message })));
       skipped.push(...w.skipped.map((s) => `claude: ${s}`), ...w.symlinks.map((s) => `claude: ${s} (symlink)`));
-      await planLinks('claude', loc.claudeDir, '~/.claude', w.symlinks);
-      await vaultExtras('claude/config', loc.claudeDir, w.skipped, ['.credentials.json']);
+      const secretLinks = await planLinks('claude', loc.claudeDir, '~/.claude', w.symlinks, CLAUDE_EXCLUDE_TOP);
+      await vaultExtras('claude/config', loc.claudeDir, [...w.skipped, ...secretLinks], ['.credentials.json']);
       w.files = await collect('claude', '~/.claude', w.files, path.join(stage, 'claude', 'config'));
 
       let claudeJson: Record<string, unknown> | null = null;
@@ -195,15 +198,13 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
           if (opts.vault.logins) for (const k of CLAUDE_LOGIN_KEYS) if (k in parsed) v[k] = parsed[k];
           vaultFiles.set('claude/claude.json', Buffer.from(JSON.stringify(v, null, 2)));
         }
+        // MCP servers, env blocks, and values elsewhere whose key clearly names a secret, as in every other config.
+        const r = stripSecretsJson(value, ['mcpServers', 'env'], { everywhere: true });
         if (!opts.keepSecrets) {
-          const r = stripMcpSecretsJson(value);
           out = r.value;
           stripped.push(...r.stripped.map((p) => `~/.claude.json ${p}`));
-        } else {
-          const secrets = findSecretLikeKeys(value);
-          if (secrets.length) warnings.push(`~/.claude.json contains secret-looking values that were kept: ${secrets.join(', ')}`);
-        }
-        await writeFile(path.join(stage, 'claude', 'claude.json'), JSON.stringify(out, null, 2));
+        } else if (r.stripped.length) warnings.push(`~/.claude.json contains secret-looking values that were kept: ${r.stripped.join(', ')}`);
+        await writeFile(path.join(stage, 'claude', 'claude.json'), JSON.stringify(out, null, 2), 0o600);
       }
       // Every JSON config, not only settings.json and .mcp.json: plugins keep OAuth client secrets and
       // API tokens in files of their own.
@@ -225,8 +226,8 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       );
       errors.push(...w.errors.map((e) => ({ path: `~/.codex/${e.rel}`, message: e.message })));
       skipped.push(...w.skipped.map((s) => `codex: ${s}`), ...w.symlinks.map((s) => `codex: ${s} (symlink)`));
-      await planLinks('codex', loc.codexDir, '~/.codex', w.symlinks);
-      await vaultExtras('codex', loc.codexDir, w.skipped, ['auth.json', '.credentials.json']);
+      const secretLinks = await planLinks('codex', loc.codexDir, '~/.codex', w.symlinks, CODEX_EXCLUDE_TOP);
+      await vaultExtras('codex', loc.codexDir, [...w.skipped, ...secretLinks], ['auth.json', '.credentials.json']);
       const codexRunning = running.some((r) => r.tool === 'codex');
       w.files = await collect('codex', '~/.codex', w.files, path.join(stage, 'codex'), codexRunning);
       let projects: string[] = [];
@@ -292,8 +293,10 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         for (const f of src.files) {
           const bp = `dev/${src.id}/${f.rel}`;
           let content: Buffer;
+          let mode: number;
           try {
             content = await fsp.readFile(f.abs);
+            mode = (await fsp.stat(f.abs)).mode & 0o777;
           } catch (e) {
             errors.push({ path: f.abs, message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
             continue;
@@ -304,14 +307,15 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
               rec.vaulted.push(f.rel);
             } else if (opts.keepSecrets) {
               // Plain text was chosen on purpose: the key travels readable, with a warning.
-              await writeBuf(path.join(stage, ...bp.split('/')), content);
+              await writeFile(path.join(stage, ...bp.split('/')), content, mode);
               rec.files.push(f.rel);
               warnings.push(`${label}/${f.rel} (a private key or credential file) was kept in plain text.`);
             } else skipped.push(`dev: ${label}/${f.rel} (private key or credential file; use a vault to move it)`);
             continue;
           }
           const dest = path.join(stage, ...bp.split('/'));
-          await writeBuf(dest, content);
+          // Writable while it's in the stage, so blanked keys can be written over it.
+          await writeFile(dest, content, mode | 0o200);
           rec.files.push(f.rel);
           if (/\.json$/i.test(f.rel)) {
             const before = stripped.length;
@@ -364,9 +368,12 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
     const list: { rel: string; abs: string; size: number; mtime: Date; mode: number }[] = [];
     // The vault goes first, so a password can be checked without reading the whole bundle.
     const order = (a: string, b: string) => (a === VAULT_FILE ? -1 : b === VAULT_FILE ? 1 : a < b ? -1 : a > b ? 1 : 0);
-    for (const [rel, abs] of [...sources.entries()].sort(([a], [b]) => order(a, b))) {
+    const sorted = [...sources.entries()].sort(([a], [b]) => order(a, b));
+    const stats = await mapLimit(sorted, 32, ([, abs]) => fsp.stat(abs).catch((e: Error) => e));
+    for (const [i, [rel, abs]] of sorted.entries()) {
       try {
-        const st = await fsp.stat(abs);
+        const st = stats[i]!;
+        if (st instanceof Error) throw st;
         list.push({ rel, abs, size: st.size, mtime: st.mtime, mode: st.mode & 0o777 });
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
@@ -402,34 +409,35 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       progress({ phase: 'pack', done: list.length, total: list.length, bytesDone: bytesTotal, bytesTotal });
       return { out: '', manifest, skipped };
     }
-    await fsp.mkdir(path.dirname(outAbs), { recursive: true });
     // A new file ('wx' fails if it exists), owner-only before any data goes in.
-    await fsp.writeFile(partAbs, '', { flag: 'wx', mode: 0o600 });
-    pack = new tar.Pack({ gzip: true, portable: true });
+    await startPart(partAbs);
     wroteOut = true;
     const acl = await restrictToOwner(partAbs);
     if (acl) warnings.push(acl);
-    written = pipeline(pack as unknown as NodeJS.ReadableStream, fs.createWriteStream(partAbs, { flags: 'r+' }), ...(signal ? [{ signal }] : []));
-    written.catch(() => {}); // awaited below; avoid an unhandled rejection while packing
     progress({ phase: 'pack', done: 0, total: list.length, bytesDone, bytesTotal });
-    for (const [i, f] of list.entries()) {
+    // The archive asks for each file when it has written the one before, so nothing piles up in memory,
+    // and when the drive fills up or disappears it simply stops asking and the write error comes out here.
+    const written = bundleStream(list, {
+      signal,
+      onBytes: (i, n) => progress({ phase: 'pack', done: i, total: list.length, path: list[i]!.rel, bytesDone: bytesDone + n, bytesTotal }),
+      onFile: (i, r) => {
+        const f = list[i]!;
+        if ('error' in r) errors.push({ path: f.rel, message: r.error });
+        else files.push({ path: f.rel, size: f.size, sha256: r.sha256 });
+        bytesDone += f.size;
+      },
+      manifest: () => {
+        if (errors.length) warnings.push(`${errors.length} file(s) or folder(s) could not be read; the bundle is incomplete.`);
+        manifest.files = files;
+        return manifest;
+      },
+    });
+    try {
+      await pipeline(written, fs.createWriteStream(partAbs, { flags: 'r+' }), ...(signal ? [{ signal }] : []));
+    } catch (e) {
       signal?.throwIfAborted();
-      progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone, bytesTotal });
-      const r = await addEntry(pack, f.rel, f.abs, f.size, f.mtime, f.mode, signal, (k) =>
-        progress({ phase: 'pack', done: i, total: list.length, path: f.rel, bytesDone: bytesDone + k, bytesTotal }),
-      );
-      if (r.error) errors.push({ path: f.rel, message: r.error });
-      else files.push({ path: f.rel, size: f.size, sha256: r.sha256! });
-      bytesDone += f.size;
+      throw storageError(e, path.dirname(outAbs));
     }
-    if (errors.length) warnings.push(`${errors.length} file(s) or folder(s) could not be read; the bundle is incomplete.`);
-    manifest.files = files;
-    const manifestBuf = Buffer.from(JSON.stringify(manifest, null, 2));
-    const mEntry = new tar.ReadEntry(new tar.Header({ path: 'manifest.json', mode: 0o644, size: manifestBuf.length, mtime: new Date(), type: 'File' }));
-    pack.add(mEntry);
-    mEntry.end(manifestBuf);
-    pack.end();
-    await written;
     progress({ phase: 'pack', done: list.length, total: list.length, bytesDone: bytesTotal, bytesTotal });
     // The bundle holds private history: keep it readable by the owner only.
     await fsp.chmod(partAbs, 0o600).catch(() => {});
@@ -439,10 +447,7 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
   } catch (e) {
     if (sinkStarted) await opts.sink!.abort().catch(() => {});
     if (wroteOut) {
-      // Let the output stream settle (open/close) first, or the file can reappear after removal.
-      pack?.destroy();
-      await written?.catch(() => {});
-      await fsp.rm(partAbs, { force: true, maxRetries: 10, retryDelay: 50 });
+      await dropPart(partAbs);
     }
     throw e;
   } finally {
@@ -457,9 +462,12 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
   async function collect(tool: 'claude' | 'codex' | 'home', label: string, input: Entry[], destRoot: string, appRunning = false): Promise<Entry[]> {
     log(`Copying ${input.length} files from ${label}`);
     const sized: (Entry & { size: number })[] = [];
-    for (const f of input) {
+    const stats = await mapLimit(input, 32, (f) => fsp.stat(f.abs).catch((e: Error) => e));
+    for (const [i, f] of input.entries()) {
       try {
-        sized.push({ ...f, size: (await fsp.stat(f.abs)).size });
+        const st = stats[i]!;
+        if (st instanceof Error) throw st;
+        sized.push({ ...f, size: st.size });
       } catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
         if (code === 'ENOENT') skipped.push(`${tool}: ${f.rel} (deleted while reading)`);
@@ -504,6 +512,8 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         }
         copied.push(f);
       } catch (e) {
+        // The copy failed, not the file: without this every file would be reported as unreadable.
+        if (isDriveFull(e)) throw new Error(`The drive with the temporary folder is full (${os.tmpdir()}). Free up space there and try again.`, { cause: e });
         errors.push({ path: `${label}/${f.rel}`, message: (e as NodeJS.ErrnoException).code ?? (e as Error).message });
       }
       bytesDone += f.size;
@@ -556,9 +566,11 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
    * (a linked skill in ~/.agents, say) is recorded, and what it points to is packed under "home/"
    * so import can recreate both. Links into node_modules or within the tool folder are left out
    * (they are rebuilt or recreated by the tool); links outside the home folder get a warning.
+   * Returns the links to files that hold secrets, which only the vault may take.
    */
-  async function planLinks(tool: 'claude' | 'codex', toolDir: string, label: string, rels: string[]): Promise<void> {
+  async function planLinks(tool: 'claude' | 'codex', toolDir: string, label: string, rels: string[], excludeTop: Set<string>): Promise<string[]> {
     const outside: string[] = [];
+    const secret: string[] = [];
     // Compare real paths (macOS temp folders, for one, sit behind a /var -> /private/var link).
     const realToolDir = await fsp.realpath(toolDir).catch(() => toolDir);
     const home = await fsp.realpath(loc.home).catch(() => loc.home);
@@ -572,23 +584,31 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
         continue;
       }
       if (/[\\/]node_modules([\\/]|$)/.test(target) || isInside(target, realToolDir)) continue;
+      const st = await fsp.stat(target).catch(() => null);
+      if (!st) continue;
+      // What never travels as a file (sign-ins, .env, caches) doesn't travel through a link either.
+      if (shouldSkip(rel, excludeTop, st.isDirectory()) || (st.isFile() && isSecretFile(target.split(path.sep).join('/')))) {
+        skipped.push(`${tool}: ${rel} (link to something agent-move leaves out)`);
+        if (st.isFile()) secret.push(rel);
+        continue;
+      }
       if (!isInside(target, home)) {
         outside.push(rel);
         continue;
       }
-      const st = await fsp.stat(target).catch(() => null);
-      if (!st) continue;
       const hrel = path.relative(home, target).split(path.sep).join('/');
       links.push({ tool, path: rel, target: hrel, kind: st.isDirectory() ? 'dir' : 'file' });
       // A small dot-folder such as ~/.agents travels whole (its hooks and settings belong together).
+      // Never a shared one such as ~/.config or ~/.ssh, where other programs keep their sign-ins.
       const top = hrel.split('/')[0]!;
       const topAbs = path.join(home, top);
-      const small = top.startsWith('.') && top !== hrel && (await sizeOf(topAbs)) <= 200 * 1024 * 1024;
+      const small = AGENT_FOLDER.test(top) && top !== hrel && (await sizeOf(topAbs)) <= 200 * 1024 * 1024;
       homeRoots.add(small ? top : hrel);
     }
     for (const l of outside.slice(0, 5))
       warnings.push(`${label}/${l} is a link to a folder outside your home folder and was not copied. Copy what it points to on the new computer.`);
     if (outside.length > 5) warnings.push(`${outside.length - 5} more link(s) in ${label} point outside your home folder and were not copied.`);
+    return secret;
   }
 
   /**
@@ -642,7 +662,7 @@ export async function exportBundle(loc: Locations, opts: ExportOptions): Promise
       hits = r.stripped;
       if (hits.length) {
         const value = wrap ? (r.value as Record<string, unknown>).mcpServers : r.value;
-        const indent = /^\uFEFF?[\[{]\s*\n(\s+)/.exec(text)?.[1]?.length ?? (jsonc ? 2 : 0);
+        const indent = indentOf(text) ?? (jsonc ? 2 : 0);
         cleaned = JSON.stringify(value, null, indent) + (text.endsWith('\n') ? '\n' : '');
         if (jsonc && !opts.keepSecrets)
           warnings.push(`${where} had comments; keys in it were blanked, so the readable copy has no comments${opts.vault ? ' (the vault keeps the original)' : ''}.`);
@@ -676,85 +696,6 @@ async function restrictToOwner(file: string): Promise<string | void> {
   }
 }
 
-async function writeBuf(dest: string, data: Buffer): Promise<void> {
-  await fsp.mkdir(path.dirname(dest), { recursive: true });
-  await fsp.writeFile(dest, data);
-}
-
-/**
- * Stream one file into the archive as an entry of exactly `size` bytes, hashing what is written.
- * A file that grows meanwhile is cut at `size`; one that shrinks or fails is padded and reported.
- */
-export async function addEntry(
-  pack: tar.Pack,
-  name: string,
-  abs: string,
-  size: number,
-  mtime: Date,
-  mode: number,
-  signal?: AbortSignal,
-  onBytes?: (n: number) => void,
-): Promise<{ sha256: string; error?: undefined } | { error: string; sha256?: undefined }> {
-  const { createHash } = await import('node:crypto');
-  const entry = new tar.ReadEntry(new tar.Header({ path: name, mode: mode || 0o644, size, mtime, type: 'File' }));
-  pack.add(entry);
-  const hash = createHash('sha256');
-  if (size === 0) {
-    entry.end();
-    return { sha256: hash.digest('hex') };
-  }
-  let n = 0;
-  let error: string | undefined;
-  await new Promise<void>((resolve) => {
-    const rs = fs.createReadStream(abs, { start: 0, end: size - 1, highWaterMark: 1 << 20 });
-    const onAbort = () => rs.destroy(new Error('aborted'));
-    signal?.addEventListener('abort', onAbort, { once: true });
-    rs.on('data', (c: string | Buffer) => {
-      const chunk = c as Buffer;
-      hash.update(chunk);
-      n += chunk.length;
-      onBytes?.(n);
-      if (!entry.write(chunk)) {
-        rs.pause();
-        entry.once('drain', () => rs.resume());
-      }
-    });
-    const done = (e?: Error) => {
-      signal?.removeEventListener('abort', onAbort);
-      if (e) error = (e as NodeJS.ErrnoException).code ?? e.message;
-      resolve();
-    };
-    rs.on('end', () => done());
-    rs.on('error', done);
-  });
-  // A cancel stops here: the archive is thrown away, and waiting to fill it would never end
-  // because nothing reads it any more.
-  signal?.throwIfAborted();
-  if (n < size) {
-    // Keep the archive valid: fill the rest of the entry.
-    error ??= 'file shrank while reading';
-    let left = size - n;
-    const zero = Buffer.alloc(Math.min(left, 1 << 20));
-    while (left > 0) {
-      const c = zero.subarray(0, Math.min(left, zero.length));
-      if (!entry.write(c)) {
-        await new Promise<void>((resolve, reject) => {
-          const onAbort = () => reject(signal!.reason);
-          signal?.addEventListener('abort', onAbort, { once: true });
-          entry.once('drain', () => {
-            signal?.removeEventListener('abort', onAbort);
-            resolve();
-          });
-        });
-      }
-      left -= c.length;
-    }
-  }
-  entry.end();
-  signal?.throwIfAborted();
-  return error ? { error } : { sha256: hash.digest('hex') };
-}
-
 async function detectClaudeProjects(
   claudeDir: string,
   claudeJson: Record<string, unknown> | null,
@@ -772,10 +713,11 @@ async function detectClaudeProjects(
   for (const dir of dirs.sort()) {
     let found: string | null = byEncoding.get(dir) ?? null;
     if (!found) {
-      const files = (await fsp.readdir(path.join(projectsDir, dir))).filter((f) => f.endsWith('.jsonl'));
+      // A folder that can't be read is already in the list of errors; it just has no known path.
+      const files = (await fsp.readdir(path.join(projectsDir, dir), { withFileTypes: true }).catch(() => [])).filter((f) => f.isFile() && f.name.endsWith('.jsonl'));
       let fallback: string | null = null;
       for (const f of files) {
-        const cwd = await findCwdInJsonl(path.join(projectsDir, dir, f));
+        const cwd = await findCwdInJsonl(path.join(projectsDir, dir, f.name));
         if (cwd && encodeClaudeProjectDir(cwd) === dir) {
           found = cwd;
           break;

@@ -229,3 +229,34 @@ details summary { cursor: pointer }
 .vault { padding: 4px 0 0 32px }
 .pwrow { display: grid; grid-template-columns: 1fr 1fr; gap: 8px }
 @media (max-width: 560px) { .pwrow { grid-template-columns: 1fr } .vault { padding-left: 0 } }
+
+/* ---------- snapshot files, undo copies ---------- */
+h2:focus { outline: none }
+.choice .pill { justify-self: start; max-width: 100%; overflow: hidden; text-overflow: ellipsis }
+.rowbtns { display: inline-flex; flex-wrap: wrap; gap: 6px }
+.rowbtns .btn { white-space: nowrap }
+.btn.danger { background: var(--bad-soft); border-color: var(--bad); color: var(--bad) }
+.copyrow { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 14px; padding: 12px 14px; align-items: center }
+.copyrow .nm { display: flex; gap: 10px; align-items: center }
+.crumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 2px; color: var(--ink-2); font-size: 13px }
+.filelist { max-height: 46vh; overflow: auto }
+.filerow { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 7px 14px }
+.filerow input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent) }
+.filerow .filename, .dirname span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.dirname { display: flex; gap: 8px; align-items: center; min-width: 0; font: inherit; font-size: 14px; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-align: left }
+.dirname:hover { color: var(--accent) }
+.empty { padding: 12px 14px }
+.bar.waiting i { width: 30% !important; transition: none; animation: waiting 1.6s ease-in-out infinite alternate }
+@keyframes waiting { from { transform: translateX(0) } to { transform: translateX(233%) } }
+@media (prefers-reduced-motion: reduce) { .bar.waiting i { animation: none } }
+@media (max-width: 760px) { .copyrow { grid-template-columns: 1fr auto } .copyrow .rowbtns { grid-column: 1 / -1 } }
+/* In a narrow window each snapshot's buttons go on their own line, instead of off the side. */
+@media (max-width: 760px) {
+  .snaps table { min-width: 0; display: block }
+  .snaps thead { display: none }
+  .snaps tbody { display: block }
+  .snaps tr { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; padding: 10px 12px; border-top: 1px solid var(--line) }
+  .snaps tr:first-child { border-top: 0 }
+  .snaps td { border: 0; padding: 0 }
+  .snaps td:last-child { flex-basis: 100% }
+}

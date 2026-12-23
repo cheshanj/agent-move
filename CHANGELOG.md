@@ -1,5 +1,88 @@
 # Changelog
 
+## 0.4.0 (2026-12-23)
+
+**Needs Node.js 22 or later.** Node.js 18 and 20 no longer get security fixes, and the fixed version of
+the archive library needs 22. On an older version, agent-move now says so and stops.
+
+### Security
+- The archive library (`tar`) had a high-severity advisory: a crafted bundle could write outside the
+  folder it is unpacked into. Updated to version 8, which has no known problems. Bundles and backup
+  folders made by earlier versions still open, and the other way round.
+- Tokens are now also blanked in comments, in the user name of a URL, in npm's `_auth`, in several
+  assignments on one line, and in Codex's `shell_environment_policy` and `otel` settings.
+- A link in `~/.claude` or `~/.codex` to a file that holds secrets was packed readable. It now goes in
+  the vault only.
+- One linked skill in `~/.config` made the whole of `~/.config` travel, other programs' sign-ins
+  included. Only folders that belong to agents, such as `~/.agents`, now travel whole.
+- Chats, settings and sign-ins that only you could read stay that way after an import (macOS and Linux).
+- A vault or backup whose integrity tag was shortened is refused.
+
+### Added
+- App: **Save as file** makes a move file from a snapshot, and **Change the password** changes a backup
+  folder's password. Both were command-line only.
+- App: **Get files** also lists git, SSH, shell and VS Code files.
+- If files go missing from the backup folder, the next snapshot stores again whatever this computer
+  still has. Before, new snapshots kept pointing at the missing data.
+- App: **Get files** on a snapshot. Browse or search it, pick files or folders, and copy them into
+  a new folder without touching the ones in use.
+- App: **Restore** now shows the same check as an import first: where each project lives on this
+  computer (editable), merge or replace chats, and the space needed. Before, a restore from the app
+  could not change project folders.
+- App: the copies made before each import or restore are listed with their size, and can be deleted.
+- App: the start screen shows when the last snapshot was taken, or that the backup drive isn't connected.
+- App: the browser's Back button moves between screens, the tab title shows a job's progress,
+  password boxes have a Show button, and keyboard focus stays put when a screen updates.
+- The backup step of an import or restore shows its progress and can be cancelled part-way.
+
+### Changed
+- Snapshots, full checks and restores use several processor cores. On a 488 MB test folder with 4
+  cores: first snapshot 13.1 s to 6.7 s, full check 5.4 s to 2.7 s, restore 13.9 s to 10.0 s.
+- Copies are instant on drives that support cloning (APFS, Btrfs, ReFS).
+
+### Fixed
+- Export hung for good when the drive it was saving to filled up. It now stops and says why,
+  with a hint about the 4 GB limit of FAT32 sticks.
+- A project you chose to keep at the same path was moved anyway when it was inside a folder that moved.
+- Between Mac and Linux, paths with escaped spaces (`Application\ Support`) were broken.
+- Paths inside settings files with comments, such as VS Code's, were not rewritten.
+- Unlocking keys replaced a `~/.claude.json` that began with a byte-order mark, losing its settings.
+- Export stopped when a folder in the chat history had a name ending in `.jsonl`.
+- SSH keys with names starting `master-`, `agent_` or `control-` were left out without a word, and a
+  read-only key on the new computer stopped the import.
+- An empty `CLAUDE_CONFIG_DIR` or `CODEX_HOME` made the current folder be used.
+- `repo passwd` kept the old password when `AGENT_MOVE_PASSWORD` was set. The new one comes from
+  `AGENT_MOVE_NEW_PASSWORD`.
+- `-o FOLDER` saves a file with the usual name in that folder, `restore --map` understands `~`, and
+  Ctrl+C works during `prune`.
+- Tab-indented settings files keep their tabs, and file names use the local date.
+- App: a malformed address stopped it, spaces at the ends of a password were dropped, "Undo import" could
+  be started twice, and the snapshot buttons were cut off in a narrow window.
+- When the backup drive failed or filled up during a snapshot, the error was first recorded against
+  whichever file was being read. The snapshot now stops with the real reason.
+- App: undoing an import from the start screen took one click; it now asks first.
+- App: "Login tokens never leave this computer" was shown even when a vault carried them.
+
+## 0.3.0 (2026-12-09)
+
+### Changed
+- Import merges chats with what the computer already has, instead of replacing them. Chats here
+  are kept, the bundle's are added, and for the same chat the copy with the latest message wins.
+  Prompt history and Codex's session index are combined, and Codex's databases are merged row by
+  row (local chats used to disappear from the Codex app's list). `--replace`, or the
+  "Replace the chats on this computer" box in the app, gives the old behaviour.
+
+### Fixed
+- Undo puts a folder back file by file when it can't be swapped whole. On Windows, the ChatGPT app's
+  `codex-windows-sandbox-service` keeps files in ~/.codex open even with the app closed. That
+  service no longer counts as Codex running.
+- Import failed with EPERM on Windows when the new computer already had read-only files at the
+  same place (git object files in Codex's plugin cache). They are now replaced.
+- A file held for a moment by antivirus or an app that just closed (EBUSY) is retried for a few
+  seconds before the import or undo gives up.
+- Undo no longer fails on a file that wasn't there before the import and still isn't (e.g. a
+  PowerShell profile on a redirected network Documents folder).
+
 ## 0.2.2 (2026-12-09)
 
 ### Fixed

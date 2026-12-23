@@ -9,7 +9,7 @@ one they are left out and you sign in again.
 It also keeps **snapshots**: encrypted backups in one folder where each snapshot after
 the first stores only what changed (see [Snapshots](#snapshots-backups-that-store-only-what-changed)).
 
-Works on macOS, Linux and Windows (Node.js 18.17+), including moves between them.
+Works on macOS, Linux and Windows (Node.js 22 or later), including moves between them.
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
 
 ## Quick start
@@ -19,6 +19,13 @@ The easiest way is the app. Run this on both computers, starting with the old on
 ```sh
 npx github:cheshanj/agent-move
 ```
+
+> **Not on npm.** Plain `npx agent-move` runs an unrelated package that happens to have the same
+> name. Always use `npx github:cheshanj/agent-move` (add `#prod` for the released version).
+>
+> npm 12 refuses GitHub installs by default (`EALLOWGIT`). Then clone and run it instead:
+> `git clone -b prod https://github.com/cheshanj/agent-move.git`, then in that folder
+> `npm ci`, `npm run build` and `node dist/src/cli.js`.
 
 A window opens in your browser. Pick "Move from this computer" on the old one and
 "Move to this computer" on the new one, then follow the steps. The app runs only on
@@ -52,12 +59,13 @@ Then sign in: run `claude` and use `/login`, and run `codex login`.
 | Everywhere  |                                                                                                    | `*.key`, `*.pem`, `.env*`, `*.lock`, `node_modules`, `.git` (outside `plugins/`)              |
 
 Linked skills and folders (symlinks, or junctions on Windows, such as skills that point into
-`~/.agents/skills`) are followed. The folder they point to is packed too, the whole top-level
-dot-folder when it is 200 MB or less, and the links are rebuilt on the new computer. Links into
+`~/.agents/skills`) are followed. The folder they point to is packed too, and the whole folder when
+it belongs to agents (such as `~/.agents`) and is 200 MB or less. The links are rebuilt on the new
+computer. Links to files that hold secrets are followed only into the vault. Links into
 `node_modules` or inside the config folder are ignored, and links outside your home folder are
 listed as warnings.
 
-Codex's SQLite databases are copied as a consistent snapshot (Node.js 22.5+), even while Codex runs, and paths stored inside them (`threads.cwd`, `rollout_path`, project roots) are rewritten on import. Earlier `*.agentmove.tgz` bundles inside a config folder are never packed again.
+Codex's SQLite databases are copied as a consistent snapshot (Node.js 22.13+), even while Codex runs, and paths stored inside them (`threads.cwd`, `rollout_path`, project roots) are rewritten on import. Earlier `*.agentmove.tgz` bundles inside a config folder are never packed again.
 
 API keys and tokens are blanked by default and listed, so you can re-enter them. That covers MCP server settings in `~/.claude.json`, `settings.json`, `.mcp.json` and Codex `config.toml` (secret-looking `env` values and headers, values after flags such as `--api-key` in `args`, URL passwords and key-like query values, and anything that looks like a token), `env` tokens such as `ANTHROPIC_AUTH_TOKEN` in `settings.json`, and Codex `[model_providers.*]` bearer tokens. `${VAR}` placeholders are kept; if the new computer already has a value for the same server, it is kept. To carry them over, use the vault (below). `--keep-secrets` still exists and keeps them in plain text, which is not recommended.
 
@@ -116,7 +124,7 @@ Use `--no-history` to leave out conversation history and keep only setup and mem
 Exporting again and again makes a full-size file each time. Snapshots keep everything an
 export takes (history, settings, developer setup and, unless `--no-logins`, your sign-ins)
 in one encrypted backup folder, and each snapshot after the first stores only what changed.
-In the app (`npx agent-move`), click **Backups**; the commands below do the same.
+In the app (`npx github:cheshanj/agent-move`), click **Backups**; the commands below do the same.
 
 ```sh
 agent-move repo init E:\agent-move-repo   # once; choose a password and write it down
@@ -133,12 +141,17 @@ agent-move prune                            # keep 7 daily, 4 weekly, 6 monthly 
 - Files are cut into pieces at content-defined points (about 1 MB), so a long chat that grew
   adds only its new pieces. Pieces are compressed, encrypted with AES-256-GCM and stored in
   packs of about 64 MB. The password unlocks a random master key (scrypt); changing the
-  password (`agent-move repo passwd`) doesn't rewrite the backups.
+  password (**Change the password** in the app, or `agent-move repo passwd`) doesn't rewrite the
+  backups. Give the new password to any scheduled task too.
 - Nothing in the folder is readable without the password, including file names. **If the
   password is lost, the backups can't be opened by anyone.**
 - Files are written once and never changed; a snapshot exists only once its file list is
   written, so a crash or Ctrl+C never damages earlier snapshots. Cleanup is two-phase: unused
   packs are marked and deleted by a later `prune` at least a day after.
+- In the app, **Get files** copies single files or folders out of a snapshot, and **Restore** lets
+  you check the project folders first. **Save as file** makes a move file from a snapshot.
+- If files go missing from the backup folder, `verify` says so, and the next snapshot stores again
+  whatever this computer still has.
 - A restore uses the same steps as `import`: the running-app check, a backup of what is there
   now (so `undo` works), path rewriting with `--map`, and rollback if anything fails.
 - Keep the backup folder on a local or USB drive for now; a cloud-synced folder can copy a
@@ -158,6 +171,16 @@ folder names, `cwd` in each session). On import:
   the text of your messages is left as it was.
 
 The import preview lists every project and flags paths that don't exist on the new computer.
+
+### Importing onto a computer that already has chats
+
+Import merges chats instead of replacing them:
+- Chats that only exist on this computer are kept, and chats that only exist in the bundle are added.
+- When both have the same chat, the copy with the latest message wins.
+- Prompt history (`history.jsonl`) and Codex's session index get the lines from both, without duplicates.
+- Codex's databases (`state_*.sqlite`, `thread_history_*.sqlite`) are merged row by row. Rows only here are kept, rows only in the bundle are added, and for the same row the newer one (by its `updated_at`) wins. Merging needs Node.js 22.13 or later; on 22.0 to 22.12, this computer's databases are kept.
+
+Settings files (`settings.json`, `config.toml`, `CLAUDE.md`, `AGENTS.md`, skills) are replaced by the bundle's copies, and the old ones go into the undo backup. Pass `--replace`, or tick "Replace the chats on this computer" in the app, to replace chats and history too.
 
 ## Safety
 
@@ -204,6 +227,7 @@ agent-move verify    [--full]
 ```
 
 Set `AGENT_MOVE_PASSWORD` to give a password without being asked (for scripts and schedules).
+`repo passwd` takes the new one from `AGENT_MOVE_NEW_PASSWORD`.
 
 ## Use as a library
 
