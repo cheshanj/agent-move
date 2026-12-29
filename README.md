@@ -1,16 +1,28 @@
 # agent-move
 
-Move your **Claude Code** and **OpenAI Codex CLI** setup to a new computer: settings,
-`CLAUDE.md` / `AGENTS.md`, memory, skills, agents, plugins, MCP servers and
-conversation history. Project paths are rewritten for the new machine. API keys,
-tokens and sign-ins travel only inside an optional **password-locked vault**; without
-one they are left out and you sign in again.
+[![QA branch CI](https://github.com/cheshanj/agent-move/actions/workflows/ci.yml/badge.svg?branch=qa&event=push)](https://github.com/cheshanj/agent-move/actions/workflows/ci.yml?query=branch%3Aqa) **qa** · [![Production branch CI](https://github.com/cheshanj/agent-move/actions/workflows/ci.yml/badge.svg?branch=prod&event=push)](https://github.com/cheshanj/agent-move/actions/workflows/ci.yml?query=branch%3Aprod) **prod** · [Apache 2.0](LICENSE)
 
-It also keeps **snapshots**: encrypted backups in one folder where each snapshot after
-the first stores only what changed (see [Snapshots](#snapshots-backups-that-store-only-what-changed)).
+Move Claude Code and OpenAI Codex CLI between computers without rebuilding your setup. Review the settings, skills, agents, MCP servers and chats to transfer. The importer rewrites project paths for the destination. Encrypted snapshots can also restore individual files.
 
-Works on macOS, Linux and Windows (Node.js 22 or later), including moves between them.
-See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
+**TypeScript · Node.js 22+ · macOS · Linux · Windows**
+
+[Quick start](#quick-start) · [What moves](#what-moves) · [Vault](#the-vault) · [Changes in 0.4.0](CHANGELOG.md)
+
+![The agent-move start screen with export, import and encrypted backup options](docs/preview.png)
+
+*The local interface with sample file counts. No personal configuration or chats are shown.*
+
+## Try a transfer with sample data
+
+Clone the repository and run the self-test from its root. It uses synthetic files to check an export and import before you move your own data.
+
+```sh
+npm ci --ignore-scripts
+npm run build
+node dist/src/bin.js --self-test
+```
+
+API keys and tokens are omitted by default. Use the password-protected vault to transfer credentials. The legacy `--keep-secrets` option can store secrets in plain text. Avoid it. Treat exported chat history as sensitive even when credentials are omitted.
 
 ## Quick start
 
